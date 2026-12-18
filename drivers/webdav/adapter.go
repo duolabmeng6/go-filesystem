@@ -264,12 +264,10 @@ func (a *Adapter) Stat(ctx context.Context, p string) (filesystem.FileInfo, erro
 	if e != nil {
 		return filesystem.FileInfo{}, e
 	}
-	for _, v := range items {
-		if v.Path == n {
-			return v, nil
-		}
+	if len(items) != 1 || items[0].Path != n {
+		return filesystem.FileInfo{}, fmt.Errorf("webdav response does not identify requested resource")
 	}
-	return filesystem.FileInfo{}, filesystem.ErrNotFound
+	return items[0], nil
 }
 func (a *Adapter) Exists(ctx context.Context, p string) (bool, error) {
 	_, e := a.Stat(ctx, p)
@@ -349,23 +347,24 @@ func (a *Adapter) MakeDirectory(ctx context.Context, p string, o filesystem.Dire
 	if e != nil {
 		return e
 	}
-	if n == "" {
-		return nil
-	}
-	cur := ""
-	for _, part := range strings.Split(n, "/") {
-		cur = path.Join(cur, part)
-		info, e := a.Stat(ctx, cur)
-		if e == nil {
-			if !info.IsDir {
-				return filesystem.ErrInvalidPath
-			}
+	// 只在明确缺失时回溯。已有目录无需逐层探测，也不跨请求缓存。
+	var missing []string
+	for cur := n; cur != "" && cur != "."; cur = path.Dir(cur) {
+		info, err := a.Stat(ctx, cur)
+		if errors.Is(err, filesystem.ErrNotFound) {
+			missing = append(missing, cur)
 			continue
 		}
-		if !errors.Is(e, filesystem.ErrNotFound) {
-			return e
+		if err != nil {
+			return err
 		}
-		res, e := a.request(ctx, "MKCOL", cur, nil, nil)
+		if !info.IsDir {
+			return filesystem.ErrInvalidPath
+		}
+		break
+	}
+	for i := len(missing) - 1; i >= 0; i-- {
+		res, e := a.request(ctx, "MKCOL", missing[i], nil, nil)
 		if e != nil {
 			return e
 		}
