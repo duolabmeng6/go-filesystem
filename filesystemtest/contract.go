@@ -5,6 +5,8 @@ import (
 	"context"
 	"errors"
 	"io"
+	"math"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -117,6 +119,39 @@ func RunDirectoryContract(t *testing.T, newDisk func(t testing.TB) *filesystem.D
 
 func RunListContract(t *testing.T, newDisk func(t testing.TB) *filesystem.Disk) {
 	t.Helper()
+	t.Run("large page sizes preserve every suffix", func(t *testing.T) {
+		disk := newDisk(t)
+		ctx := t.Context()
+		for _, p := range []string{"a.txt", "b.txt", "dir/c.txt", "dir/nested/d.txt"} {
+			if err := disk.Put(ctx, p, []byte(p)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		for _, recursive := range []bool{false, true} {
+			mode := filesystem.WithRecursive(recursive)
+			full, err := disk.ListPage(ctx, "", mode, filesystem.WithPageSize(20))
+			if err != nil || len(full.Items) < 2 || full.NextCursor != "" {
+				t.Fatalf("reference: %+v %v", full, err)
+			}
+			for _, size := range []int{math.MaxInt, math.MaxInt - 1} {
+				cursor := ""
+				for i := range full.Items {
+					page, err := disk.ListPage(ctx, "", mode, filesystem.WithCursor(cursor), filesystem.WithPageSize(size))
+					if err != nil || page.NextCursor != "" || !slices.EqualFunc(page.Items, full.Items[i:], func(a, b filesystem.Entry) bool { return a.Path == b.Path && a.Type == b.Type }) {
+						t.Fatalf("recursive=%v size=%d offset=%d: %+v %v", recursive, size, i, page, err)
+					}
+					if i+1 == len(full.Items) {
+						break
+					}
+					one, err := disk.ListPage(ctx, "", mode, filesystem.WithCursor(cursor), filesystem.WithPageSize(1))
+					if err != nil || len(one.Items) != 1 || one.Items[0].Path != full.Items[i].Path || one.NextCursor == "" {
+						t.Fatalf("single: %+v %v", one, err)
+					}
+					cursor = one.NextCursor
+				}
+			}
+		}
+	})
 	t.Run("flat recursive and paged list", func(t *testing.T) {
 		disk := newDisk(t)
 		ctx := context.Background()

@@ -206,23 +206,17 @@ func (a *Adapter) ListPage(ctx context.Context, prefix string, opts filesystem.L
 	if err != nil {
 		return filesystem.Page{}, err
 	}
-	start := 0
 	if opts.Cursor != "" {
-		for start < len(entries) && entries[start].Path <= opts.Cursor {
-			start++
-		}
+		start := sort.Search(len(entries), func(i int) bool { return entries[i].Path > opts.Cursor })
+		entries = entries[start:]
 	}
-	end := start + pageSize
-	page := filesystem.Page{}
-	if end < len(entries) {
-		page.Items = entries[start:end]
-		page.NextCursor = page.Items[len(page.Items)-1].Path
-		return page, nil
+	if len(entries) > pageSize {
+		return filesystem.Page{Items: entries[:pageSize], NextCursor: entries[pageSize-1].Path}, nil
 	}
-	if start < len(entries) {
-		page.Items = entries[start:]
+	if len(entries) == 0 {
+		return filesystem.Page{}, nil
 	}
-	return page, nil
+	return filesystem.Page{Items: entries}, nil
 }
 
 func (a *Adapter) listEntries(prefix string, recursive bool) ([]filesystem.Entry, error) {
@@ -267,7 +261,7 @@ func (a *Adapter) listEntries(prefix string, recursive bool) ([]filesystem.Entry
 			}
 			entries = append(entries, entry)
 		}
-		sort.SliceStable(entries, func(i, j int) bool { return entries[i].Path < entries[j].Path })
+		// ReadDir already sorts names within this single directory.
 		return entries, nil
 	}
 	err = filepath.WalkDir(resolvedBase, func(current string, d os.DirEntry, walkErr error) error {

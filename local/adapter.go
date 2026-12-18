@@ -11,7 +11,6 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
-	"sort"
 	"strings"
 	"time"
 
@@ -555,7 +554,11 @@ func (a *Adapter) listFlat(ctx context.Context, dir string, displayPrefix string
 	if err != nil {
 		return nil, mapLocalError(err)
 	}
-	items := make([]filesystem.Entry, 0, min(len(entries), pageSize+1))
+	capacity := len(entries)
+	if pageSize < capacity {
+		capacity = pageSize + 1
+	}
+	items := make([]filesystem.Entry, 0, capacity)
 	for _, entry := range entries {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -580,7 +583,7 @@ func (a *Adapter) listFlat(ctx context.Context, dir string, displayPrefix string
 }
 
 func (a *Adapter) listRecursive(ctx context.Context, dir string, displayPrefix string, cursor string, pageSize int) ([]filesystem.Entry, error) {
-	items := make([]filesystem.Entry, 0, pageSize+1)
+	items := make([]filesystem.Entry, 0, min(pageSize, defaultPageSize)+1)
 	err := filepath.WalkDir(dir, func(path string, entry fs.DirEntry, err error) error {
 		if err != nil {
 			return mapLocalError(err)
@@ -618,12 +621,7 @@ func (a *Adapter) listRecursive(ctx context.Context, dir string, displayPrefix s
 	if err != nil {
 		return nil, err
 	}
-	sort.SliceStable(items, func(i, j int) bool {
-		return pathorder.Compare(items[i].Path, items[j].Path) < 0
-	})
-	if len(items) > pageSize {
-		items = items[:pageSize+1]
-	}
+	// WalkDir already visits siblings in lexical order, parent before descendants.
 	return items, nil
 }
 

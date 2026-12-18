@@ -3,7 +3,6 @@ package smb
 import (
 	"context"
 	"crypto/rand"
-	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -13,7 +12,7 @@ import (
 	"net"
 	"os"
 	"path"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -21,7 +20,7 @@ import (
 
 	smb2 "github.com/cloudsoda/go-smb2"
 	"github.com/duolabmeng6/go-filesystem"
-	"github.com/duolabmeng6/go-filesystem/internal/pathorder"
+	"github.com/duolabmeng6/go-filesystem/listing"
 )
 
 type Config struct {
@@ -420,67 +419,18 @@ func (a *Adapter) ListPage(ctx context.Context, p string, o filesystem.ListOptio
 	if e != nil {
 		return filesystem.Page{}, e
 	}
-	limit := o.PageSize
-	if limit <= 0 {
-		limit = 1000
+	request, err := listing.New(o)
+	if err != nil {
+		return filesystem.Page{}, filesystem.ErrInvalidPath
 	}
-	cursor := ""
-	if o.Cursor != "" {
-		raw, e := base64.RawURLEncoding.DecodeString(o.Cursor)
-		if e != nil {
-			return filesystem.Page{}, filesystem.ErrInvalidPath
+	share := a.share.WithContext(ctx)
+	return request.Read(ctx, t, p, func(dir string) ([]os.FileInfo, error) {
+		entries, err := share.ReadDir(dir)
+		if err != nil {
+			return nil, mapError(err)
 		}
-		cursor = string(raw)
-	}
-	items := make([]filesystem.Entry, 0, limit+1)
-	var walk func(string, string) error
-	walk = func(dir, prefix string) error {
-		list, e := a.share.WithContext(ctx).ReadDir(dir)
-		if e != nil {
-			return mapError(e)
-		}
-		sort.Slice(list, func(i, j int) bool { return list[i].Name() < list[j].Name() })
-		for _, v := range list {
-			if e = ctx.Err(); e != nil {
-				return e
-			}
-			if v.Mode()&os.ModeSymlink != 0 {
-				continue
-			}
-			name := v.Name()
-			if prefix != "" {
-				name = prefix + "/" + name
-			}
-			if cursor == "" || pathorder.Compare(name, cursor) > 0 {
-				kind := filesystem.EntryFile
-				if v.IsDir() {
-					kind = filesystem.EntryDirectory
-				}
-				items = append(items, filesystem.Entry{Path: name, Type: kind, Size: v.Size(), LastModified: v.ModTime()})
-				if len(items) > limit {
-					return nil
-				}
-			}
-			if o.Recursive && v.IsDir() {
-				if e = walk(path.Join(dir, v.Name()), name); e != nil {
-					return e
-				}
-				if len(items) > limit {
-					return nil
-				}
-			}
-		}
-		return nil
-	}
-	if e = walk(t, p); e != nil {
-		return filesystem.Page{}, e
-	}
-	page := filesystem.Page{Items: items}
-	if len(items) > limit {
-		page.Items = items[:limit]
-		page.NextCursor = base64.RawURLEncoding.EncodeToString([]byte(page.Items[len(page.Items)-1].Path))
-	}
-	return page, nil
+		return slices.DeleteFunc(entries, func(info os.FileInfo) bool { return info.Mode()&os.ModeSymlink != 0 }), nil
+	})
 }
 
 type contextReader struct {
