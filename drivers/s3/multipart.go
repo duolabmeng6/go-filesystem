@@ -5,20 +5,18 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"sort"
 	"strconv"
-	"strings"
 
 	awss3 "github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
 	"github.com/aws/smithy-go"
 	"github.com/duolabmeng6/go-filesystem"
+	"github.com/duolabmeng6/go-filesystem/internal/partlist"
 )
 
 const (
 	s3MultipartMinPartSize = int64(5 * 1024 * 1024)
 	s3MultipartMaxPartSize = int64(5 * 1024 * 1024 * 1024)
-	s3MultipartMaxParts    = 10000
 )
 
 func (a *Adapter) CreateMultipartUpload(ctx context.Context, path string, opts filesystem.WriteOptions) (filesystem.MultipartUpload, error) {
@@ -36,12 +34,8 @@ func (a *Adapter) CreateMultipartUpload(ctx context.Context, path string, opts f
 		return filesystem.MultipartUpload{}, filesystem.ErrUnsupported
 	}
 	if !opts.Overwrite {
-		exists, err := a.Exists(ctx, path)
-		if err != nil {
+		if err := a.checkTargetAbsent(ctx, path); err != nil {
 			return filesystem.MultipartUpload{}, err
-		}
-		if exists {
-			return filesystem.MultipartUpload{}, filesystem.ErrAlreadyExists
 		}
 	}
 	input := &awss3.CreateMultipartUploadInput{
@@ -62,7 +56,7 @@ func (a *Adapter) CreateMultipartUpload(ctx context.Context, path string, opts f
 		Path:        path,
 		MinPartSize: s3MultipartMinPartSize,
 		MaxPartSize: s3MultipartMaxPartSize,
-		MaxParts:    s3MultipartMaxParts,
+		MaxParts:    partlist.MaxParts,
 	}, nil
 }
 
@@ -72,6 +66,9 @@ func (a *Adapter) UploadPart(ctx context.Context, path string, uploadID string, 
 	}
 	if r == nil {
 		return filesystem.MultipartUploadPart{}, fmt.Errorf("%w: nil reader", filesystem.ErrInvalidPath)
+	}
+	if !partlist.ValidNumber(partNumber) {
+		return filesystem.MultipartUploadPart{}, fmt.Errorf("%w: invalid part number", filesystem.ErrInvalidPath)
 	}
 	part := int32(partNumber)
 	input := &awss3.UploadPartInput{
@@ -102,7 +99,6 @@ func (a *Adapter) ListMultipartUploadParts(ctx context.Context, path string, upl
 	parts := make([]filesystem.MultipartUploadPart, 0)
 	var marker *string
 	previousMarker := 0
-	seen := make(map[int]struct{})
 	for {
 		output, err := a.client.ListParts(ctx, &awss3.ListPartsInput{
 			Bucket:           &a.bucket,
@@ -117,44 +113,31 @@ func (a *Adapter) ListMultipartUploadParts(ctx context.Context, path string, upl
 		if output == nil || output.IsTruncated == nil {
 			return nil, fmt.Errorf("s3 list parts: missing pagination status")
 		}
-		pageMax := previousMarker
-		for _, part := range output.Parts {
-			if part.PartNumber == nil || *part.PartNumber < 1 || *part.PartNumber > s3MultipartMaxParts || part.Size == nil || *part.Size < 0 || part.ETag == nil || strings.TrimSpace(*part.ETag) == "" {
-				return nil, fmt.Errorf("s3 list parts: invalid or missing part metadata")
+		next := 0
+		if *output.IsTruncated {
+			if output.NextPartNumberMarker == nil {
+				return nil, fmt.Errorf("s3 list parts: missing next part marker")
 			}
-			partNumber := int(*part.PartNumber)
-			if partNumber <= previousMarker {
-				return nil, fmt.Errorf("s3 list parts: part number does not advance past marker")
+			next, err = strconv.Atoi(*output.NextPartNumberMarker)
+			if err != nil {
+				return nil, fmt.Errorf("s3 list parts: invalid next part marker")
 			}
-			if _, exists := seen[partNumber]; exists {
-				return nil, fmt.Errorf("s3 list parts: duplicate part number %d", partNumber)
+		}
+		parts, err = partlist.AppendPage(parts, output.Parts, previousMarker, next, *output.IsTruncated, func(p types.Part) filesystem.MultipartUploadPart {
+			if p.PartNumber == nil || p.Size == nil {
+				return filesystem.MultipartUploadPart{}
 			}
-			seen[partNumber] = struct{}{}
-			if partNumber > pageMax {
-				pageMax = partNumber
-			}
-			parts = append(parts, filesystem.MultipartUploadPart{
-				PartNumber: partNumber,
-				ETag:       *part.ETag,
-				Size:       *part.Size,
-			})
+			return filesystem.MultipartUploadPart{PartNumber: int(*p.PartNumber), Size: *p.Size, ETag: awsString(p.ETag)}
+		})
+		if err != nil {
+			return nil, fmt.Errorf("s3 list parts: %w", err)
 		}
 		if !*output.IsTruncated {
 			break
 		}
-		if output.NextPartNumberMarker == nil {
-			return nil, fmt.Errorf("s3 list parts: missing next part marker")
-		}
-		nextMarker, err := strconv.Atoi(*output.NextPartNumberMarker)
-		if err != nil || nextMarker <= previousMarker || nextMarker > s3MultipartMaxParts || nextMarker != pageMax {
-			return nil, fmt.Errorf("s3 list parts: invalid next part marker")
-		}
-		previousMarker = nextMarker
+		previousMarker = next
 		marker = output.NextPartNumberMarker
 	}
-	sort.Slice(parts, func(i, j int) bool {
-		return parts[i].PartNumber < parts[j].PartNumber
-	})
 	return parts, nil
 }
 
@@ -165,21 +148,16 @@ func (a *Adapter) CompleteMultipartUpload(ctx context.Context, path string, uplo
 	if !opts.Visibility.Valid() {
 		return filesystem.ErrInvalidVisibility
 	}
-	if len(parts) == 0 {
-		return fmt.Errorf("%w: no uploaded parts", filesystem.ErrInvalidPath)
+	parts, err := partlist.Manifest(parts, true)
+	if err != nil {
+		return err
 	}
 	if !opts.Overwrite {
-		exists, err := a.Exists(ctx, path)
-		if err != nil {
+		if err := a.checkTargetAbsent(ctx, path); err != nil {
 			return err
 		}
-		if exists {
-			return filesystem.ErrAlreadyExists
-		}
 	}
-	sort.Slice(parts, func(i, j int) bool {
-		return parts[i].PartNumber < parts[j].PartNumber
-	})
+
 	completed := make([]types.CompletedPart, 0, len(parts))
 	for _, part := range parts {
 		partNumber := int32(part.PartNumber)
@@ -199,7 +177,7 @@ func (a *Adapter) CompleteMultipartUpload(ctx context.Context, path string, uplo
 	if !opts.Overwrite {
 		input.IfNoneMatch = stringPtr("*")
 	}
-	_, err := a.client.CompleteMultipartUpload(ctx, input)
+	_, err = a.client.CompleteMultipartUpload(ctx, input)
 	var apiErr smithy.APIError
 	if !opts.Overwrite && errors.As(err, &apiErr) && apiErr.ErrorCode() == "ConditionalRequestConflict" {
 		return fmt.Errorf("%w: %w", filesystem.ErrMultipartConflict, err)

@@ -16,12 +16,12 @@ import (
 	"strings"
 
 	"github.com/duolabmeng6/go-filesystem"
+	"github.com/duolabmeng6/go-filesystem/internal/partlist"
 )
 
 const (
 	localMultipartMinPartSize = int64(1)
 	localMultipartMaxPartSize = int64(5 * 1024 * 1024 * 1024)
-	localMultipartMaxParts    = 10000
 )
 
 type multipartMetadata struct {
@@ -80,7 +80,7 @@ func (a *Adapter) CreateMultipartUpload(ctx context.Context, path string, opts f
 		Path:        path,
 		MinPartSize: localMultipartMinPartSize,
 		MaxPartSize: localMultipartMaxPartSize,
-		MaxParts:    localMultipartMaxParts,
+		MaxParts:    partlist.MaxParts,
 	}, nil
 }
 
@@ -96,7 +96,7 @@ func (a *Adapter) UploadPart(ctx context.Context, path string, uploadID string, 
 	if _, err := a.readMultipartMetadata(path, uploadID); err != nil {
 		return filesystem.MultipartUploadPart{}, err
 	}
-	if partNumber < 1 || partNumber > localMultipartMaxParts {
+	if !partlist.ValidNumber(partNumber) {
 		return filesystem.MultipartUploadPart{}, fmt.Errorf("%w: invalid part number", filesystem.ErrInvalidPath)
 	}
 	partLock, err := a.lockMultipartPart(ctx, uploadID, partNumber)
@@ -216,17 +216,13 @@ func (a *Adapter) CompleteMultipartUpload(ctx context.Context, path string, uplo
 			return err
 		}
 	}
-	if len(parts) == 0 {
-		return fmt.Errorf("%w: no uploaded parts", filesystem.ErrInvalidPath)
+	parts, err = partlist.Manifest(parts, false)
+	if err != nil {
+		return err
 	}
-	sort.Slice(parts, func(i, j int) bool {
-		return parts[i].PartNumber < parts[j].PartNumber
-	})
+
 	metas := make([]multipartPartMetadata, 0, len(parts))
-	for i, part := range parts {
-		if part.PartNumber < 1 || part.PartNumber > localMultipartMaxParts || (i > 0 && parts[i-1].PartNumber == part.PartNumber) {
-			return fmt.Errorf("%w: invalid or duplicate part number", filesystem.ErrInvalidPath)
-		}
+	for _, part := range parts {
 		var meta multipartPartMetadata
 		if err := readJSON(a.multipartPartMetaPath(uploadID, part.PartNumber), &meta); err != nil {
 			return err

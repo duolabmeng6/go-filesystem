@@ -52,12 +52,8 @@ func (a *Adapter) Write(ctx context.Context, path string, r io.Reader, opts file
 		return filesystem.ErrUnsupported
 	}
 	if !opts.Overwrite {
-		exists, err := a.Exists(ctx, path)
-		if err != nil {
+		if err := a.checkTargetAbsent(ctx, path); err != nil {
 			return err
-		}
-		if exists {
-			return filesystem.ErrAlreadyExists
 		}
 	}
 	body, contentLength, cleanup, err := preparePutObjectBody(r)
@@ -162,6 +158,14 @@ func (a *Adapter) Delete(ctx context.Context, path string) error {
 func (a *Adapter) DeleteDirectoryMarker(ctx context.Context, dir string) error {
 	_, err := a.client.DeleteObject(ctx, &awss3.DeleteObjectInput{Bucket: &a.bucket, Key: stringPtr(dir + "/")})
 	return mapError(err)
+}
+
+func (a *Adapter) checkTargetAbsent(ctx context.Context, path string) error {
+	exists, err := a.Exists(ctx, path)
+	if exists {
+		return filesystem.ErrAlreadyExists
+	}
+	return err
 }
 
 func (a *Adapter) Exists(ctx context.Context, path string) (bool, error) {

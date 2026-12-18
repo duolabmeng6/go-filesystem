@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -349,4 +350,27 @@ func TestMultipartLockProcessHelper(t *testing.T) {
 	defer lock.Close()
 	_, _ = fmt.Fprintln(os.Stdout, "ready")
 	_, _ = io.CopyN(io.Discard, os.Stdin, 1)
+}
+
+func TestMultipartCompletionPreservesCallerOrder(t *testing.T) {
+	d := newTestDisk(t)
+	ctx := t.Context()
+	u, err := d.CreateMultipartUpload(ctx, "file")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var parts []filesystem.MultipartUploadPart
+	for _, n := range []int{3, 1, 2} {
+		if _, err := d.UploadPart(ctx, "file", u.UploadID, n, strings.NewReader(fmt.Sprint(n)), 1); err != nil {
+			t.Fatal(err)
+		}
+		parts = append(parts, filesystem.MultipartUploadPart{PartNumber: n})
+	}
+	before := slices.Clone(parts)
+	if err := d.CompleteMultipartUpload(ctx, "file", u.UploadID, parts); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := d.Get(ctx, "file"); err != nil || string(got) != "123" || !slices.Equal(parts, before) {
+		t.Fatalf("data=%q parts=%v err=%v", got, parts, err)
+	}
 }

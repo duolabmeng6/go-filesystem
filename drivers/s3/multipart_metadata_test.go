@@ -3,6 +3,7 @@ package s3
 import (
 	"context"
 	"errors"
+	"strconv"
 	"testing"
 
 	awss3 "github.com/aws/aws-sdk-go-v2/service/s3"
@@ -91,6 +92,26 @@ func TestPartMetadataProduct(t *testing.T) {
 					t.Fatalf("accepted part %d %d %q", n, size, tag)
 				}
 			}
+		}
+	}
+}
+
+func BenchmarkListParts(b *testing.B) {
+	c := &metadataListClient{}
+	for i := range 10 {
+		page := &awss3.ListPartsOutput{IsTruncated: boolPtr(i < 9), NextPartNumberMarker: stringPtr(strconv.Itoa((i + 1) * 1000))}
+		for j := range 1000 {
+			size := int64(1)
+			page.Parts = append(page.Parts, types.Part{PartNumber: int32Ptr(int32(i*1000 + j + 1)), Size: &size, ETag: stringPtr("tag")})
+		}
+		c.pages = append(c.pages, page)
+	}
+	a := &Adapter{client: c, bucket: "bucket"}
+	for b.Loop() {
+		c.calls = 0
+		parts, err := a.ListMultipartUploadParts(b.Context(), "key", "upload")
+		if err != nil || len(parts) != 10000 || parts[9999].PartNumber != 10000 {
+			b.Fatal(len(parts), err)
 		}
 	}
 }

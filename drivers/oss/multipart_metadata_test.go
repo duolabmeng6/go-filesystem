@@ -82,3 +82,22 @@ func TestPartMetadataProduct(t *testing.T) {
 		}
 	}
 }
+
+func BenchmarkListParts(b *testing.B) {
+	c := &metadataListClient{}
+	for i := range 10 {
+		page := &aliyunoss.ListPartsResult{IsTruncated: i < 9, NextPartNumberMarker: int32((i + 1) * 1000)}
+		for j := range 1000 {
+			page.Parts = append(page.Parts, aliyunoss.Part{PartNumber: int32(i*1000 + j + 1), Size: 1, ETag: aliyunoss.Ptr("tag")})
+		}
+		c.pages = append(c.pages, page)
+	}
+	a := &Adapter{client: c, bucket: "bucket"}
+	for b.Loop() {
+		c.calls = 0
+		parts, err := a.ListMultipartUploadParts(b.Context(), "key", "upload")
+		if err != nil || len(parts) != 10000 || parts[9999].PartNumber != 10000 {
+			b.Fatal(len(parts), err)
+		}
+	}
+}
