@@ -204,7 +204,7 @@ func (a *Adapter) CompleteMultipartUpload(ctx context.Context, path string, uplo
 	if !opts.Overwrite && errors.As(err, &apiErr) && apiErr.ErrorCode() == "ConditionalRequestConflict" {
 		return fmt.Errorf("%w: %w", filesystem.ErrMultipartConflict, err)
 	}
-	return mapError(err)
+	return mapWriteError(err, opts.Overwrite)
 }
 
 func (a *Adapter) AbortMultipartUpload(ctx context.Context, path string, uploadID string) error {

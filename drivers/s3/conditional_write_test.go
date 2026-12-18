@@ -126,12 +126,13 @@ func TestConditionalWriteErrorsDoNotFallBack(t *testing.T) {
 		t.Fatal(err)
 	}
 	err = adapter.Write(context.Background(), "doc", strings.NewReader("content"), filesystem.WriteOptions{})
-	if err == nil || errors.Is(err, filesystem.ErrAlreadyExists) || client.puts != 1 {
+	var rejected *ConditionalWriteError
+	if !errors.As(err, &rejected) || errors.Is(err, filesystem.ErrAlreadyExists) || client.puts != 1 {
 		t.Fatalf("expected unsupported conditional write to fail without retry, got %v after %d puts", err, client.puts)
 	}
 	parts := []filesystem.MultipartUploadPart{{PartNumber: 1, ETag: "test"}}
 	err = adapter.CompleteMultipartUpload(context.Background(), "doc", "upload", parts, filesystem.WriteOptions{})
-	if err == nil || errors.Is(err, filesystem.ErrAlreadyExists) || client.completes != 1 {
+	if !errors.As(err, &rejected) || errors.Is(err, filesystem.ErrAlreadyExists) || client.completes != 1 {
 		t.Fatalf("expected unsupported conditional completion to fail without retry, got %v after %d completions", err, client.completes)
 	}
 	client.code = "ConditionalRequestConflict"
@@ -186,5 +187,19 @@ func TestOverwriteWritesDoNotSendConditionalHeader(t *testing.T) {
 	}
 	if client.lastComplete.IfNoneMatch != nil || string(client.objects["doc"].data) != "multipart" {
 		t.Fatalf("overwrite completion used condition or failed: %#v", client.lastComplete.IfNoneMatch)
+	}
+}
+
+func TestConditionalRejectionClassification(t *testing.T) {
+	for _, code := range []string{"NotImplemented", "AccessDenied", "InternalError", "PreconditionFailed"} {
+		for _, overwrite := range []bool{false, true} {
+			cause := apiError(code)
+			err := mapWriteError(cause, overwrite)
+			var rejected *ConditionalWriteError
+			want := code == "NotImplemented" && !overwrite
+			if errors.As(err, &rejected) != want || (want && (!errors.Is(err, cause) || errors.Is(err, filesystem.ErrUnsupported))) {
+				t.Fatalf("code=%s overwrite=%t: %v", code, overwrite, err)
+			}
+		}
 	}
 }

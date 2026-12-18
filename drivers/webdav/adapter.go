@@ -1,6 +1,7 @@
 package webdav
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/xml"
@@ -19,6 +20,9 @@ import (
 	"github.com/duolabmeng6/go-filesystem"
 	"github.com/duolabmeng6/go-filesystem/internal/pathorder"
 )
+
+// ErrCollectionNameTooLong 表示服务端明确拒绝过长的集合名。
+var ErrCollectionNameTooLong = fmt.Errorf("%w: webdav collection name too long", filesystem.ErrInvalidPath)
 
 type Adapter struct {
 	base               *url.URL
@@ -85,7 +89,16 @@ func (a *Adapter) request(ctx context.Context, method, p string, body io.Reader,
 		return nil, fmt.Errorf("webdav connection: %w", e)
 	}
 	if res.StatusCode < 200 || res.StatusCode >= 300 {
-		res.Body.Close()
+		defer res.Body.Close()
+		if method == "MKCOL" && res.StatusCode == http.StatusBadRequest {
+			// Only expose a recognized reason. Other server messages can include credentials.
+			var failure struct {
+				Message string `xml:"message"`
+			}
+			if xml.NewDecoder(io.LimitReader(res.Body, 8<<10)).Decode(&failure) == nil && strings.EqualFold(strings.TrimSpace(failure.Message), "sandbox name is too long") {
+				return nil, ErrCollectionNameTooLong
+			}
+		}
 		switch res.StatusCode {
 		case 404:
 			return nil, filesystem.ErrNotFound
@@ -292,24 +305,30 @@ func (a *Adapter) Write(ctx context.Context, p string, r io.Reader, o filesystem
 			return filesystem.ErrAlreadyExists
 		}
 	}
-	// A known Content-Length is required by some WebDAV servers, including cloud providers.
-	f, e := os.CreateTemp("", "afile-webdav-*")
-	if e != nil {
-		return e
-	}
-	defer os.Remove(f.Name())
-	defer f.Close()
-	if _, e = io.Copy(f, &contextReader{ctx: ctx, reader: r}); e != nil {
-		return e
-	}
-	if _, e = f.Seek(0, io.SeekStart); e != nil {
-		return e
+	// net/http supplies the exact remaining length for in-memory readers.
+	switch r.(type) {
+	case *bytes.Reader, *bytes.Buffer, *strings.Reader:
+	default:
+		// Some servers reject chunked PUT. Spool only unknown-length streams.
+		f, e := os.CreateTemp("", "afile-webdav-*")
+		if e != nil {
+			return e
+		}
+		defer os.Remove(f.Name())
+		defer f.Close()
+		if _, e = io.Copy(f, &contextReader{ctx: ctx, reader: r}); e != nil {
+			return e
+		}
+		if _, e = f.Seek(0, io.SeekStart); e != nil {
+			return e
+		}
+		r = f
 	}
 	h := map[string]string{}
 	if !o.Overwrite {
 		h["If-None-Match"] = "*"
 	}
-	res, e := a.request(ctx, "PUT", n, f, h)
+	res, e := a.request(ctx, "PUT", n, r, h)
 	if e != nil {
 		return e
 	}

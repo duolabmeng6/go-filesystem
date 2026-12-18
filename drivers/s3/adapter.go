@@ -79,7 +79,7 @@ func (a *Adapter) Write(ctx context.Context, path string, r io.Reader, opts file
 		}
 	}
 	_, err = a.client.PutObject(ctx, input)
-	return mapError(err)
+	return mapWriteError(err, opts.Overwrite)
 }
 
 func preparePutObjectBody(r io.Reader) (io.Reader, int64, func(), error) {
@@ -366,6 +366,20 @@ func (a *Adapter) head(ctx context.Context, path string) (*awss3.HeadObjectOutpu
 		return nil, mapError(err)
 	}
 	return output, nil
+}
+
+// ConditionalWriteError 表示服务端拒绝带防覆盖条件的请求。调用方不能据此自动改为覆盖写入。
+type ConditionalWriteError struct{ cause error }
+
+func (e *ConditionalWriteError) Error() string { return "s3: conditional write rejected by provider" }
+func (e *ConditionalWriteError) Unwrap() error { return e.cause }
+
+func mapWriteError(err error, overwrite bool) error {
+	var apiErr smithy.APIError
+	if !overwrite && errors.As(err, &apiErr) && apiErr.ErrorCode() == "NotImplemented" {
+		return &ConditionalWriteError{cause: err}
+	}
+	return mapError(err)
 }
 
 func mapError(err error) error {
