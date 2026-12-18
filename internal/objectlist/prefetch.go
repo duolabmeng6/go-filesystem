@@ -18,37 +18,44 @@ const (
 	maxPrefetchObjects     = maxPrefetchPages * defaultPageSize
 )
 
-func PrefetchDirectories[T filesystem.Adapter](ctx context.Context, disk *filesystem.Disk, root string, first filesystem.Page, offset int) (map[string]filesystem.Page, error) {
+func PrefetchDirectories[T filesystem.Adapter](ctx context.Context, disk *filesystem.Disk, root, cursor string, current filesystem.Page, offset int) (map[string]filesystem.Page, bool, error) {
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	if disk == nil || offset < 0 {
-		return nil, errors.New("objectlist: invalid directory prefetch arguments")
+		return nil, false, errors.New("objectlist: invalid directory prefetch arguments")
 	}
 	a := disk.Adapter()
 	if wrapped, ok := a.(interface{ Unwrap() filesystem.Adapter }); ok {
 		a = wrapped.Unwrap()
 	}
 	if _, ok := a.(T); !ok {
-		return nil, nil
+		return nil, false, nil
 	}
 	// 始终通过原盘发起请求，以保留路径前缀等约束。
-	return prefetchDirectories(ctx, disk, root, first, offset)
+	return prefetchDirectories(ctx, disk, root, cursor, current, offset)
 }
 
-func prefetchDirectories(ctx context.Context, disk *filesystem.Disk, root string, first filesystem.Page, offset int) (map[string]filesystem.Page, error) {
-	if offset >= len(first.Items) {
-		return nil, nil
+func prefetchDirectories(ctx context.Context, disk *filesystem.Disk, root, cursor string, current filesystem.Page, offset int) (map[string]filesystem.Page, bool, error) {
+	if offset >= len(current.Items) {
+		return nil, false, nil
 	}
 	dirs := 0
-	for _, item := range first.Items[offset:] {
+	for _, item := range current.Items[offset:] {
 		if item.Type == filesystem.EntryDirectory {
 			dirs++
 		}
 	}
-	if dirs < minPrefetchDirectories {
-		return nil, nil
+	// A resumed delimiter listing still requires a recursive scan from the
+	// beginning. Avoid paying for that scan for a short final suffix.
+	if dirs < minPrefetchDirectories || (cursor != "" && current.NextCursor == "" && dirs < defaultPageSize/2) {
+		return nil, false, nil
 	}
+	pages, err := fetchTree(ctx, disk, root, cursor, current)
+	return pages, true, err
+}
+
+func fetchTree(ctx context.Context, disk *filesystem.Disk, root, cursor string, current filesystem.Page) (map[string]filesystem.Page, error) {
 	// A recursive token is unrelated to the delimiter token in the walk.
 	// Only use a complete enumeration. Cap speculative work even on empty pages.
 	var flat filesystem.Page
@@ -78,7 +85,7 @@ func prefetchDirectories(ctx context.Context, disk *filesystem.Disk, root string
 		flat.Items = append(flat.Items, page.Items...)
 		flat.NextCursor = page.NextCursor
 		if flat.NextCursor == "" {
-			return indexDirectoryPages(root, first, flat), nil
+			return indexDirectoryPages(root, cursor, current, flat), nil
 		}
 	}
 	return nil, nil
@@ -86,7 +93,7 @@ func prefetchDirectories(ctx context.Context, disk *filesystem.Disk, root string
 
 // A truncated listing cannot establish completeness of any implicit subtree.
 // Rebuild only bounded, complete trees and keep the existing traversal cursor.
-func indexDirectoryPages(root string, first, flat filesystem.Page) map[string]filesystem.Page {
+func indexDirectoryPages(root, cursor string, current, flat filesystem.Page) map[string]filesystem.Page {
 	if flat.NextCursor != "" || len(flat.Items) > maxPrefetchObjects {
 		return nil
 	}
@@ -144,10 +151,10 @@ func indexDirectoryPages(root string, first, flat filesystem.Page) map[string]fi
 			return strings.Compare(a.Path, b.Path)
 		})
 	}
-	if first.NextCursor != "" {
+	if cursor != "" || current.NextCursor != "" {
 		// The root must always advance through its real delimiter pages. A global
 		// lexical sort can differ from the per-page ordering around "/" and ".".
-		for _, item := range first.Items {
+		for _, item := range current.Items {
 			if item.Type == filesystem.EntryDirectory {
 				if _, ok := pages[item.Path]; !ok {
 					return nil
@@ -155,7 +162,7 @@ func indexDirectoryPages(root string, first, flat filesystem.Page) map[string]fi
 			}
 		}
 		delete(pages, root)
-	} else if !slices.EqualFunc(first.Items, pages[root].Items, func(a, b filesystem.Entry) bool { return a.Path == b.Path && a.Type == b.Type }) {
+	} else if !slices.EqualFunc(current.Items, pages[root].Items, func(a, b filesystem.Entry) bool { return a.Path == b.Path && a.Type == b.Type }) {
 		return nil
 	}
 	return pages

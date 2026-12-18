@@ -62,7 +62,7 @@ func TestIndexAgreesWithDelimiter(t *testing.T) {
 				flat.Items = append(flat.Items, filesystem.Entry{Type: filesystem.EntryFile, Path: p, Size: int64(i + 1)})
 			}
 			first := delimiterPage(root, flat.Items)
-			pages := indexDirectoryPages(root, first, flat)
+			pages := indexDirectoryPages(root, "", first, flat)
 			if pages == nil {
 				t.Fatalf("root %q mask %d rejected", root, mask)
 			}
@@ -93,12 +93,12 @@ func TestIndexAgreesWithDelimiter(t *testing.T) {
 func TestIndexRejectsPartialOrInconsistentInput(t *testing.T) {
 	first := filesystem.Page{Items: []filesystem.Entry{{Path: "root/dir", Type: filesystem.EntryDirectory}}}
 	for _, key := range []string{"root/dir/../escape", "root/dir//x", "root2/dir/x", "root/other/x", "root/dir/" + strings.Repeat("d/", 4*defaultPageSize+1) + "file"} {
-		if indexDirectoryPages("root", first, filesystem.Page{Items: []filesystem.Entry{{Type: filesystem.EntryFile, Path: key}}}) != nil {
+		if indexDirectoryPages("root", "", first, filesystem.Page{Items: []filesystem.Entry{{Type: filesystem.EntryFile, Path: key}}}) != nil {
 			t.Fatalf("indexed inconsistent key of length %d", len(key))
 		}
 	}
 	flat := filesystem.Page{Items: []filesystem.Entry{{Type: filesystem.EntryFile, Path: "root/dir/file"}}, NextCursor: "next"}
-	if indexDirectoryPages("root", first, flat) != nil {
+	if indexDirectoryPages("root", "", first, flat) != nil {
 		t.Fatal("indexed partial page")
 	}
 }
@@ -128,19 +128,19 @@ func TestSearchBatchErrors(t *testing.T) {
 	}
 	a := &recursiveSearchFault{err: searchHTTPError(500)}
 	svc := filesystem.NewDisk(a)
-	if _, err := prefetchDirectories(t.Context(), svc, "", first, 1); err != nil || a.calls != 0 {
+	if _, _, err := prefetchDirectories(t.Context(), svc, "", "", first, 1); err != nil || a.calls != 0 {
 		t.Fatal("short tail enumerated")
 	}
-	if _, err := prefetchDirectories(t.Context(), svc, "", first, 0); !errors.Is(err, a.err) {
+	if _, _, err := prefetchDirectories(t.Context(), svc, "", "", first, 0); !errors.Is(err, a.err) {
 		t.Fatal(err)
 	}
 	a.err = searchHTTPError(403)
-	if pages, err := prefetchDirectories(t.Context(), svc, "", first, 0); err != nil || pages != nil || a.calls != 2 {
+	if pages, _, err := prefetchDirectories(t.Context(), svc, "", "", first, 0); err != nil || pages != nil || a.calls != 2 {
 		t.Fatalf("delimiter-only policy: %v %v", pages, err)
 	}
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
-	if _, err := prefetchDirectories(ctx, svc, "", first, 0); !errors.Is(err, context.Canceled) {
+	if _, _, err := prefetchDirectories(ctx, svc, "", "", first, 0); !errors.Is(err, context.Canceled) {
 		t.Fatal(err)
 	}
 }
@@ -156,7 +156,7 @@ func (a *recursivePages) ListPage(_ context.Context, root string, opts filesyste
 	if root != "root" || !opts.Recursive || opts.PageSize != defaultPageSize {
 		panic("unexpected request scope")
 	}
-	if a.calls > 0 && opts.Cursor != a.responses[a.calls-1].NextCursor {
+	if a.calls == 0 && opts.Cursor != "" || a.calls > 0 && opts.Cursor != a.responses[a.calls-1].NextCursor {
 		panic("wrong continuation token")
 	}
 	a.calls++
@@ -193,7 +193,7 @@ func TestRecursivePageBoundaries(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			a := &recursivePages{responses: tc.pages, fault: tc.fault}
 			svc := filesystem.NewDisk(a)
-			pages, err := prefetchDirectories(t.Context(), svc, "root", first, 0)
+			pages, _, err := prefetchDirectories(t.Context(), svc, "root", "", first, 0)
 			if !errors.Is(err, tc.want) || a.calls != tc.count || (pages != nil) != tc.complete {
 				t.Fatalf("calls=%d indexed=%d err=%v", a.calls, len(pages), err)
 			}
@@ -221,12 +221,42 @@ func TestIndexRespectsRemoteDirectoryBoundaries(t *testing.T) {
 		}
 		first := delimiterPage("base", keys)
 		flat := filesystem.Page{Items: keys}
-		pages := indexDirectoryPages("base", first, flat)
+		pages := indexDirectoryPages("base", "", first, flat)
 		if _, ok := pages["base/items"]; ok != (count < defaultPageSize) {
 			t.Fatalf("indexed %d children: %v", count, ok)
 		}
 		if got := pages["base/other"]; len(got.Items) != 1 || got.Items[0] != keys[1] {
 			t.Fatalf("unrelated subtree changed: %v", got)
+		}
+	}
+}
+
+func TestPrefetchResumesWithoutReplacingRoot(t *testing.T) {
+	var keys []filesystem.Entry
+	for i := range 600 {
+		keys = append(keys, filesystem.Entry{Path: fmt.Sprintf("root/d%03d/report", i), Type: filesystem.EntryFile})
+	}
+	root := delimiterPage("root", keys)
+	for _, next := range []string{"", "another"} {
+		for _, offset := range []int{0, 35, 36, 37, 519, 520, 521, 536} {
+			current := filesystem.Page{Items: root.Items[64:], NextCursor: next}
+			a := &recursivePages{responses: []filesystem.Page{{Items: keys}}}
+			pages, attempted, err := prefetchDirectories(t.Context(), filesystem.NewDisk(a), "root", "delimiter", current, offset)
+			expected := 0
+			if remaining := len(current.Items) - offset; remaining >= 16 && (next != "" || remaining >= 500) {
+				expected = 1
+			}
+			if err != nil || attempted != (expected == 1) || a.calls != expected || len(pages) != expected*len(keys) {
+				t.Fatalf("next=%q offset=%d calls=%d pages=%d err=%v", next, offset, a.calls, len(pages), err)
+			}
+			if _, ok := pages["root"]; ok {
+				t.Fatal("replaced a paginated root")
+			}
+			for _, child := range current.Items[offset:] {
+				if expected != 0 && !slices.Equal(pages[child.Path].Items, delimiterPage(child.Path, keys).Items) {
+					t.Fatalf("invalid child %q", child.Path)
+				}
+			}
 		}
 	}
 }
