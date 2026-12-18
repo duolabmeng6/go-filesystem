@@ -206,15 +206,32 @@ func (d *Disk) Get(ctx context.Context, p string) ([]byte, error) {
 }
 
 func (d *Disk) Open(ctx context.Context, p string) (io.ReadCloser, error) {
+	rc, _, err := d.open(ctx, p, false)
+	return rc, err
+}
+
+// OpenWithContentType 同时取得原始流和本次读取附带的 MIME 类型。
+// 驱动不提供类型时返回空字符串，不额外读取文件或请求元数据。
+func (d *Disk) OpenWithContentType(ctx context.Context, p string) (io.ReadCloser, string, error) {
+	return d.open(ctx, p, true)
+}
+
+func (d *Disk) open(ctx context.Context, p string, withType bool) (io.ReadCloser, string, error) {
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	normalized, err := normalizeNonEmptyPath(p)
 	if err != nil {
-		return nil, newOpError("open", d.name, p, err)
+		return nil, "", newOpError("open", d.name, p, err)
+	}
+	if provider, ok := d.adapter.(interface {
+		OpenWithContentType(context.Context, string) (io.ReadCloser, string, error)
+	}); ok && withType {
+		rc, mime, err := provider.OpenWithContentType(ctx, normalized)
+		return rc, mime, newOpError("open", d.name, normalized, err)
 	}
 	rc, err := d.adapter.Open(ctx, normalized)
-	return rc, newOpError("open", d.name, normalized, err)
+	return rc, "", newOpError("open", d.name, normalized, err)
 }
 
 func (d *Disk) Delete(ctx context.Context, p string) error {

@@ -2,6 +2,8 @@
 package objecttest
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -30,8 +32,45 @@ func (tr *transport) RoundTrip(r *http.Request) (*http.Response, error) {
 
 // FullRead checks complete and empty responses, including a contradictory
 // Content-Range header on an otherwise successful status.
-func FullRead(t *testing.T, create func(*testing.T, string, *http.Client) filesystem.Adapter) {
+func FullRead(t *testing.T, wantType string, create func(*testing.T, string, *http.Client) filesystem.Adapter) {
 	t.Helper()
+	t.Run("stream metadata", func(t *testing.T) {
+		var requests atomic.Int32
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			requests.Add(1)
+			if r.Method != "GET" || r.URL.Path == "" {
+				t.Errorf("unexpected %s %s", r.Method, r.URL.Path)
+			}
+			w.Header().Set("Content-Type", "text/markdown")
+			io.WriteString(w, "# document")
+		}))
+		defer server.Close()
+		tr := &transport{}
+		adapter := create(t, server.URL, &http.Client{Transport: tr})
+		disk := filesystem.NewDisk(adapter)
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		if _, _, err := disk.OpenWithContentType(ctx, "file"); !errors.Is(err, context.Canceled) {
+			t.Fatal(err)
+		}
+		for _, invalid := range []string{"", "../file", "/file"} {
+			if _, _, err := disk.OpenWithContentType(t.Context(), invalid); !errors.Is(err, filesystem.ErrInvalidPath) {
+				t.Fatalf("invalid %q: %v", invalid, err)
+			}
+		}
+		body, mime, err := disk.OpenWithContentType(t.Context(), "file")
+		if err != nil {
+			t.Fatal(err)
+		}
+		data, err := io.ReadAll(body)
+		closeErr := body.Close()
+		if err != nil || closeErr != nil || string(data) != "# document" || tr.closed.Load() != 1 || requests.Load() != 1 {
+			t.Fatalf("data=%q err=%v close=%v closes=%d requests=%d", data, err, closeErr, tr.closed.Load(), requests.Load())
+		}
+		if mime != wantType {
+			t.Fatalf("type=%q want %q", mime, wantType)
+		}
+	})
 	for status := 200; status < 300; status++ {
 		for _, partial := range []bool{false, true} {
 			for _, payload := range []string{"", "contents"} {

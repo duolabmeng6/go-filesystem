@@ -13,6 +13,7 @@ import (
 	aliyunoss "github.com/aliyun/alibabacloud-oss-go-sdk-v2/oss"
 	"github.com/duolabmeng6/go-filesystem"
 	"github.com/duolabmeng6/go-filesystem/internal/objectlist"
+	"github.com/duolabmeng6/go-filesystem/internal/objectread"
 )
 
 const deleteObjectsBatchSize = 1000
@@ -59,8 +60,14 @@ func (a *Adapter) Write(ctx context.Context, path string, r io.Reader, opts file
 }
 
 func (a *Adapter) Open(ctx context.Context, path string) (io.ReadCloser, error) {
+	body, _, err := a.OpenWithContentType(ctx, path)
+	return body, err
+}
+
+// OpenWithContentType 返回同一次 GetObject 的原始流和对象类型。
+func (a *Adapter) OpenWithContentType(ctx context.Context, path string) (io.ReadCloser, string, error) {
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	result, err := a.client.GetObject(ctx, &aliyunoss.GetObjectRequest{
 		Bucket: aliyunoss.Ptr(a.bucket),
@@ -70,21 +77,12 @@ func (a *Adapter) Open(ctx context.Context, path string) (io.ReadCloser, error) 
 		if result != nil && result.Body != nil {
 			_ = result.Body.Close()
 		}
-		return nil, mapError(err)
+		return nil, "", mapError(err)
 	}
 	if result == nil {
-		return nil, fmt.Errorf("oss: empty GetObject response")
+		return nil, "", fmt.Errorf("oss: empty GetObject response")
 	}
-	if result.ContentRange != nil || (result.StatusCode != 0 && result.StatusCode != http.StatusOK && result.StatusCode != http.StatusNonAuthoritativeInfo) {
-		if result.Body != nil {
-			_ = result.Body.Close()
-		}
-		return nil, fmt.Errorf("oss: unexpected partial or incomplete GetObject response (status %d)", result.StatusCode)
-	}
-	if result.Body == nil {
-		return nil, fmt.Errorf("oss: GetObject response has no body")
-	}
-	return result.Body, nil
+	return objectread.Full("oss", result.Body, result.StatusCode, result.ContentRange, result.ContentType)
 }
 
 func (a *Adapter) Delete(ctx context.Context, path string) error {
@@ -349,10 +347,7 @@ func (a *Adapter) MimeType(ctx context.Context, path string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if result.ContentType == nil {
-		return "application/octet-stream", nil
-	}
-	return *result.ContentType, nil
+	return objectread.Type(result.ContentType), nil
 }
 
 func (a *Adapter) head(ctx context.Context, path string) (*aliyunoss.HeadObjectResult, error) {

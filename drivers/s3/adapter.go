@@ -20,6 +20,7 @@ import (
 	smithyhttp "github.com/aws/smithy-go/transport/http"
 	"github.com/duolabmeng6/go-filesystem"
 	"github.com/duolabmeng6/go-filesystem/internal/objectlist"
+	"github.com/duolabmeng6/go-filesystem/internal/objectread"
 )
 
 type Adapter struct {
@@ -119,8 +120,14 @@ func preparePutObjectBody(r io.Reader) (io.Reader, int64, func(), error) {
 }
 
 func (a *Adapter) Open(ctx context.Context, path string) (io.ReadCloser, error) {
+	body, _, err := a.OpenWithContentType(ctx, path)
+	return body, err
+}
+
+// OpenWithContentType 返回同一次 GetObject 的原始流和对象类型。
+func (a *Adapter) OpenWithContentType(ctx context.Context, path string) (io.ReadCloser, string, error) {
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	output, err := a.client.GetObject(ctx, &awss3.GetObjectInput{Bucket: &a.bucket, Key: &path}, func(options *awss3.Options) {
 		options.APIOptions = append(options.APIOptions, awsmiddleware.AddRawResponseToMetadata)
@@ -129,25 +136,16 @@ func (a *Adapter) Open(ctx context.Context, path string) (io.ReadCloser, error) 
 		if output != nil && output.Body != nil {
 			_ = output.Body.Close()
 		}
-		return nil, mapError(err)
+		return nil, "", mapError(err)
 	}
 	if output == nil {
-		return nil, fmt.Errorf("s3: empty GetObject response")
+		return nil, "", fmt.Errorf("s3: empty GetObject response")
 	}
 	status := 0
 	if response, ok := awsmiddleware.GetRawResponse(output.ResultMetadata).(*smithyhttp.Response); ok && response != nil && response.Response != nil {
 		status = response.StatusCode
 	}
-	if output.ContentRange != nil || (status != 0 && status != http.StatusOK && status != http.StatusNonAuthoritativeInfo) {
-		if output.Body != nil {
-			_ = output.Body.Close()
-		}
-		return nil, fmt.Errorf("s3: unexpected partial or incomplete GetObject response (status %d)", status)
-	}
-	if output.Body == nil {
-		return nil, fmt.Errorf("s3: GetObject response has no body")
-	}
-	return output.Body, nil
+	return objectread.Full("s3", output.Body, status, output.ContentRange, output.ContentType)
 }
 
 func (a *Adapter) Delete(ctx context.Context, path string) error {
@@ -354,10 +352,7 @@ func (a *Adapter) MimeType(ctx context.Context, path string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if output.ContentType == nil {
-		return "application/octet-stream", nil
-	}
-	return *output.ContentType, nil
+	return objectread.Type(output.ContentType), nil
 }
 
 func (a *Adapter) head(ctx context.Context, path string) (*awss3.HeadObjectOutput, error) {
