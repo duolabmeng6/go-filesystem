@@ -7,18 +7,15 @@ import (
 	"io"
 	"net/http"
 	"net/url"
-	"sort"
 	"strings"
 	"time"
 
 	aliyunoss "github.com/aliyun/alibabacloud-oss-go-sdk-v2/oss"
 	"github.com/duolabmeng6/go-filesystem"
+	"github.com/duolabmeng6/go-filesystem/internal/objectlist"
 )
 
-const (
-	defaultPageSize        = 1000
-	deleteObjectsBatchSize = 1000
-)
+const deleteObjectsBatchSize = 1000
 
 type Adapter struct {
 	client       Client
@@ -210,17 +207,7 @@ func (a *Adapter) ListPage(ctx context.Context, prefix string, opts filesystem.L
 	if err := ctx.Err(); err != nil {
 		return filesystem.Page{}, err
 	}
-	pageSize := opts.PageSize
-	if pageSize <= 0 {
-		pageSize = defaultPageSize
-	}
-	if pageSize > defaultPageSize {
-		pageSize = defaultPageSize
-	}
-	listPrefix := prefix
-	if listPrefix != "" {
-		listPrefix += "/"
-	}
+	listPrefix, pageSize := objectlist.Parameters(prefix, opts.PageSize)
 	request := &aliyunoss.ListObjectsV2Request{
 		Bucket:            aliyunoss.Ptr(a.bucket),
 		Prefix:            aliyunoss.Ptr(listPrefix),
@@ -234,40 +221,14 @@ func (a *Adapter) ListPage(ctx context.Context, prefix string, opts filesystem.L
 	if err != nil {
 		return filesystem.Page{}, mapError(err)
 	}
-	items := make([]filesystem.Entry, 0, len(result.Contents)+len(result.CommonPrefixes))
+	page := objectlist.NewPage(listPrefix, len(result.Contents)+len(result.CommonPrefixes))
 	for _, object := range result.Contents {
-		key := aliyunoss.ToString(object.Key)
-		if key == "" || key == listPrefix {
-			continue
-		}
-		modified := time.Time{}
-		if object.LastModified != nil {
-			modified = *object.LastModified
-		}
-		items = append(items, filesystem.Entry{
-			Path:         key,
-			Type:         filesystem.EntryFile,
-			Size:         object.Size,
-			LastModified: modified,
-		})
+		page.File(aliyunoss.ToString(object.Key), object.Size, object.LastModified)
 	}
-	for _, commonPrefix := range result.CommonPrefixes {
-		path := strings.TrimSuffix(aliyunoss.ToString(commonPrefix.Prefix), "/")
-		if path == "" {
-			continue
-		}
-		items = append(items, filesystem.Entry{
-			Path: path,
-			Type: filesystem.EntryDirectory,
-		})
+	for _, prefix := range result.CommonPrefixes {
+		page.Directory(aliyunoss.ToString(prefix.Prefix))
 	}
-	sort.SliceStable(items, func(i, j int) bool {
-		return items[i].Path < items[j].Path
-	})
-	return filesystem.Page{
-		Items:      items,
-		NextCursor: aliyunoss.ToString(result.NextContinuationToken),
-	}, nil
+	return page.Finish(aliyunoss.ToString(result.NextContinuationToken)), nil
 }
 
 func (a *Adapter) Capabilities() filesystem.CapabilitySet {

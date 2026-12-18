@@ -140,3 +140,23 @@ func TestVersionedBucketPropagatesExistenceCheckError(t *testing.T) {
 		t.Fatalf("explicit overwrite should not check existence: %v", err)
 	}
 }
+
+func TestVersionedExistingTargetProduct(t *testing.T) {
+	for _, name := range []string{"a", "dir/a", "目录/a & b"} {
+		for _, suffix := range []string{"", "/"} {
+			for _, newData := range []string{"", "x", "long replacement"} {
+				c := &versionedMockClient{mockClient: newMockClient()}
+				key := name + suffix
+				c.objects[key] = mockObject{data: []byte("old")}
+				d, err := NewDisk(Config{Bucket: "bucket", Region: "cn-hangzhou", Client: c})
+				if err != nil {
+					t.Fatal(err)
+				}
+				err = d.Put(t.Context(), name, []byte(newData), filesystem.WithOverwrite(false))
+				if !errors.Is(err, filesystem.ErrAlreadyExists) || c.putCalls != 0 || string(c.objects[key].data) != "old" {
+					t.Fatalf("%q %q: %d writes, %v", key, newData, c.putCalls, err)
+				}
+			}
+		}
+	}
+}

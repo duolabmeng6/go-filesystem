@@ -8,10 +8,10 @@ import (
 	"net/http"
 	"net/url"
 	"os"
-	"sort"
 	"strings"
 	"time"
 
+	"github.com/aws/aws-sdk-go-v2/aws"
 	awsmiddleware "github.com/aws/aws-sdk-go-v2/aws/middleware"
 	awshttp "github.com/aws/aws-sdk-go-v2/aws/transport/http"
 	awss3 "github.com/aws/aws-sdk-go-v2/service/s3"
@@ -19,9 +19,8 @@ import (
 	"github.com/aws/smithy-go"
 	smithyhttp "github.com/aws/smithy-go/transport/http"
 	"github.com/duolabmeng6/go-filesystem"
+	"github.com/duolabmeng6/go-filesystem/internal/objectlist"
 )
-
-const defaultPageSize = 1000
 
 type Adapter struct {
 	client       Client
@@ -209,17 +208,7 @@ func (a *Adapter) ListPage(ctx context.Context, prefix string, opts filesystem.L
 	if err := ctx.Err(); err != nil {
 		return filesystem.Page{}, err
 	}
-	pageSize := opts.PageSize
-	if pageSize <= 0 {
-		pageSize = defaultPageSize
-	}
-	if pageSize > defaultPageSize {
-		pageSize = defaultPageSize
-	}
-	listPrefix := prefix
-	if listPrefix != "" {
-		listPrefix += "/"
-	}
+	listPrefix, pageSize := objectlist.Parameters(prefix, opts.PageSize)
 	input := &awss3.ListObjectsV2Input{
 		Bucket:            &a.bucket,
 		Prefix:            &listPrefix,
@@ -233,31 +222,14 @@ func (a *Adapter) ListPage(ctx context.Context, prefix string, opts filesystem.L
 	if err != nil {
 		return filesystem.Page{}, mapError(err)
 	}
-	items := make([]filesystem.Entry, 0, len(output.Contents)+len(output.CommonPrefixes))
+	page := objectlist.NewPage(listPrefix, len(output.Contents)+len(output.CommonPrefixes))
 	for _, object := range output.Contents {
-		key := awsString(object.Key)
-		if key == "" || key == listPrefix {
-			continue
-		}
-		modified := time.Time{}
-		if object.LastModified != nil {
-			modified = *object.LastModified
-		}
-		size := int64(0)
-		if object.Size != nil {
-			size = *object.Size
-		}
-		items = append(items, filesystem.Entry{Path: key, Type: filesystem.EntryFile, Size: size, LastModified: modified})
+		page.File(awsString(object.Key), aws.ToInt64(object.Size), object.LastModified)
 	}
-	for _, commonPrefix := range output.CommonPrefixes {
-		path := strings.TrimSuffix(awsString(commonPrefix.Prefix), "/")
-		if path == "" {
-			continue
-		}
-		items = append(items, filesystem.Entry{Path: path, Type: filesystem.EntryDirectory})
+	for _, prefix := range output.CommonPrefixes {
+		page.Directory(awsString(prefix.Prefix))
 	}
-	sort.SliceStable(items, func(i, j int) bool { return items[i].Path < items[j].Path })
-	return filesystem.Page{Items: items, NextCursor: awsString(output.NextContinuationToken)}, nil
+	return page.Finish(awsString(output.NextContinuationToken)), nil
 }
 
 func (a *Adapter) Capabilities() filesystem.CapabilitySet {

@@ -753,3 +753,31 @@ func boolPtr(value bool) *bool { return &value }
 func urlPathUnescape(value string) (string, error) {
 	return strings.ReplaceAll(value, "%20", " "), nil
 }
+
+func TestACLInheritanceProduct(t *testing.T) {
+	values := []filesystem.Visibility{"", filesystem.VisibilityDefault, filesystem.VisibilityPublic, filesystem.VisibilityPrivate}
+	for _, base := range values {
+		for _, override := range values {
+			c := newMockClient()
+			a, err := New(t.Context(), Config{Bucket: "bucket", Region: "us-east-1", Visibility: base, Client: c})
+			if err != nil {
+				t.Fatal(err)
+			}
+			options := filesystem.WriteOptions{Overwrite: true, Visibility: override}
+			if err = a.Write(t.Context(), "test", strings.NewReader("x"), options); err != nil {
+				t.Fatal(err)
+			}
+			if _, err = a.CreateMultipartUpload(t.Context(), "parts", options); err != nil {
+				t.Fatal(err)
+			}
+			effective := override
+			if effective == "" {
+				effective = base
+			}
+			want := map[filesystem.Visibility]types.ObjectCannedACL{filesystem.VisibilityPublic: types.ObjectCannedACLPublicRead, filesystem.VisibilityPrivate: types.ObjectCannedACLPrivate}[effective]
+			if c.lastPut.ACL != want || c.lastCreate.ACL != want {
+				t.Fatalf("base=%q override=%q: put=%q multipart=%q want=%q", base, override, c.lastPut.ACL, c.lastCreate.ACL, want)
+			}
+		}
+	}
+}

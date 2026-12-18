@@ -430,7 +430,13 @@ func (a *Adapter) ListPage(ctx context.Context, p string, o filesystem.ListOptio
 			if path.Dir(v.Path) != dir && !(dir == "" && path.Dir(v.Path) == ".") {
 				return fmt.Errorf("webdav response contains unexpected path")
 			}
-			if cursor == "" || pathorder.Compare(v.Path, cursor) > 0 {
+			order := pathorder.Compare(v.Path, cursor)
+			// In depth-first order only a cursor ancestor can contain later
+			// descendants when its own path sorts strictly before the cursor.
+			if order < 0 && !strings.HasPrefix(cursor, v.Path+"/") {
+				continue
+			}
+			if order > 0 {
 				kind := filesystem.EntryFile
 				if v.IsDir {
 					kind = filesystem.EntryDirectory

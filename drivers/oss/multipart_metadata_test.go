@@ -62,3 +62,23 @@ func TestListMultipartUploadPartsAcceptsEmptyPartAndPagination(t *testing.T) {
 		t.Fatalf("unexpected parts=%v calls=%d err=%v", parts, client.calls, err)
 	}
 }
+
+func TestPartMetadataProduct(t *testing.T) {
+	for _, n := range []int32{-1, 0, 1, 9999, 10000, 10001} {
+		for _, size := range []int64{-1, 0, 1, 1 << 32} {
+			for _, tag := range []string{"", " ", "etag"} {
+				valid := n >= 1 && n <= 10000 && size >= 0 && tag == "etag"
+				client := &metadataListClient{mockClient: newMockClient(), pages: []*aliyunoss.ListPartsResult{{Parts: []aliyunoss.Part{{PartNumber: n, Size: size, ETag: &tag}}}}}
+				a := &Adapter{client: client, bucket: "bucket"}
+				parts, err := a.ListMultipartUploadParts(t.Context(), "key", "id")
+				if valid {
+					if err != nil || len(parts) != 1 || parts[0].PartNumber != int(n) || parts[0].Size != size || parts[0].ETag != tag {
+						t.Fatalf("lost part %d %d %q: %v %v", n, size, tag, parts, err)
+					}
+				} else if err == nil || parts != nil {
+					t.Fatalf("accepted part %d %d %q", n, size, tag)
+				}
+			}
+		}
+	}
+}

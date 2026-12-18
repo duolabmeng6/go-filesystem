@@ -10,59 +10,17 @@ import (
 	"testing"
 
 	"github.com/duolabmeng6/go-filesystem"
+	"github.com/duolabmeng6/go-filesystem/internal/objecttest"
 )
 
 func TestFullReadRejectsPartialResponse(t *testing.T) {
-	for _, tc := range []struct {
-		name, contentRange string
-		status             int
-		wantError          bool
-	}{
-		{"complete", "", http.StatusOK, false},
-		{"complete non authoritative", "", http.StatusNonAuthoritativeInfo, false},
-		{"non authoritative with range", "bytes 0-2/10", http.StatusNonAuthoritativeInfo, true},
-		{"partial", "bytes 0-2/10", http.StatusPartialContent, true},
-		{"partial without header", "", http.StatusPartialContent, true},
-		{"range header on ok", "bytes 0-2/10", http.StatusOK, true},
-		{"accepted", "", http.StatusAccepted, true},
-		{"no content", "", http.StatusNoContent, true},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				if r.Method != http.MethodGet || r.Header.Get("Range") != "" {
-					t.Errorf("unexpected request: %s Range=%q", r.Method, r.Header.Get("Range"))
-				}
-				if tc.contentRange != "" {
-					w.Header().Set("Content-Range", tc.contentRange)
-				}
-				w.WriteHeader(tc.status)
-				if tc.status != http.StatusNoContent {
-					_, _ = io.WriteString(w, "abc")
-				}
-			}))
-			defer server.Close()
-			a, err := NewFactory()(context.Background(), filesystem.DiskConfig{Options: map[string]any{"url": server.URL + "/dav/"}})
-			if err != nil {
-				t.Fatal(err)
-			}
-			reader, err := a.Open(context.Background(), "test.txt")
-			if tc.wantError {
-				if err == nil {
-					reader.Close()
-					t.Fatal("partial or incomplete response accepted")
-				}
-				return
-			}
-			if err != nil {
-				t.Fatal(err)
-			}
-			body, err := io.ReadAll(reader)
-			reader.Close()
-			if err != nil || string(body) != "abc" {
-				t.Fatalf("body = %q, %v", body, err)
-			}
-		})
-	}
+	objecttest.FullRead(t, func(t *testing.T, endpoint string, client *http.Client) filesystem.Adapter {
+		base, err := ParseURL(endpoint + "/dav/")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return &Adapter{base: base, client: client}
+	})
 }
 
 func TestWriteRequiresCompletedResponse(t *testing.T) {
