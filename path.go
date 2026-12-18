@@ -2,35 +2,9 @@ package filesystem
 
 import (
 	"fmt"
-	"path"
 	"strings"
 	"unicode"
 )
-
-var windowsReservedNames = map[string]struct{}{
-	"CON":  {},
-	"PRN":  {},
-	"AUX":  {},
-	"NUL":  {},
-	"COM1": {},
-	"COM2": {},
-	"COM3": {},
-	"COM4": {},
-	"COM5": {},
-	"COM6": {},
-	"COM7": {},
-	"COM8": {},
-	"COM9": {},
-	"LPT1": {},
-	"LPT2": {},
-	"LPT3": {},
-	"LPT4": {},
-	"LPT5": {},
-	"LPT6": {},
-	"LPT7": {},
-	"LPT8": {},
-	"LPT9": {},
-}
 
 func NormalizePath(p string) (string, error) {
 	if p == "" {
@@ -47,8 +21,7 @@ func NormalizePath(p string) (string, error) {
 			return "", fmt.Errorf("%w: control characters are not allowed", ErrInvalidPath)
 		}
 	}
-	segments := strings.Split(p, "/")
-	for _, segment := range segments {
+	for segment := range strings.SplitSeq(p, "/") {
 		if segment == "" {
 			return "", fmt.Errorf("%w: empty path segment", ErrInvalidPath)
 		}
@@ -62,11 +35,8 @@ func NormalizePath(p string) (string, error) {
 			return "", fmt.Errorf("%w: reserved Windows name %q", ErrInvalidPath, segment)
 		}
 	}
-	cleaned := path.Clean(p)
-	if cleaned == "." || strings.HasPrefix(cleaned, "../") || cleaned == ".." {
-		return "", fmt.Errorf("%w: path escapes root", ErrInvalidPath)
-	}
-	return cleaned, nil
+	// Empty and dot segments were rejected above, so cleaning cannot change p.
+	return p, nil
 }
 
 func normalizeNonEmptyPath(p string) (string, error) {
@@ -81,15 +51,26 @@ func normalizeNonEmptyPath(p string) (string, error) {
 }
 
 func isWindowsReservedName(segment string) bool {
-	name := segment
-	if idx := strings.IndexByte(name, '.'); idx >= 0 {
-		name = name[:idx]
+	stem, _, _ := strings.Cut(segment, ".")
+	stem = strings.TrimRight(stem, " ")
+	// Only three or four ASCII letters/digits can match after Unicode
+	// uppercasing. Avoid allocating an uppercase copy of every component.
+	var name [4]byte
+	n := 0
+	for _, r := range stem {
+		if n == len(name) {
+			return false
+		}
+		upper := unicode.ToUpper(r)
+		if upper > unicode.MaxASCII {
+			return false
+		}
+		name[n] = byte(upper)
+		n++
 	}
-	name = strings.TrimRight(name, " ")
-	name = strings.TrimRight(name, ".")
-	if name == "" {
-		return false
+	switch string(name[:n]) {
+	case "CON", "PRN", "AUX", "NUL":
+		return true
 	}
-	_, ok := windowsReservedNames[strings.ToUpper(name)]
-	return ok
+	return n == 4 && name[3] >= '1' && name[3] <= '9' && (string(name[:3]) == "COM" || string(name[:3]) == "LPT")
 }
