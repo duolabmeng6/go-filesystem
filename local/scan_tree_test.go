@@ -35,7 +35,7 @@ func scanFixture(t testing.TB, folders, files int) (*filesystem.Disk, string) {
 }
 
 func TestScanTreePageEquivalence(t *testing.T) {
-	disk, root := scanFixture(t, 5, 205)
+	disk, root := scanFixture(t, 5, scanBatchSize+1)
 	for _, name := range []string{"组-000.txt", "组-000!", "组-000/empty", "组-000/first/nested"} {
 		if err := os.MkdirAll(filepath.Join(root, "tree", name), 0700); err != nil {
 			t.Fatal(err)
@@ -172,5 +172,92 @@ func TestScanTreeRejectsReplacedRootAndLinks(t *testing.T) {
 			t.Fatalf("replaceRoot=%v: %v %v", replaceRoot, child, err)
 		}
 		it.Close()
+	}
+}
+
+func BenchmarkWideScan(b *testing.B) {
+	const files = 8192
+	disk, _ := scanFixture(b, 1, files)
+	for _, count := range []int{1, files} {
+		b.Run(fmt.Sprintf("take%d", count), func(b *testing.B) {
+			ctx := b.Context()
+			b.ReportAllocs()
+			for b.Loop() {
+				it, err := disk.ScanTree(ctx, "tree/组-000")
+				if err != nil {
+					b.Fatal(err)
+				}
+				for range count {
+					if _, err := it.Next(ctx); err != nil {
+						b.Fatal(err)
+					}
+				}
+				if err := it.Close(); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
+func TestScanTreeBatchResume(t *testing.T) {
+	for _, change := range []string{"missing", "directory-link", "file-link", "replacement"} {
+		t.Run(change, func(t *testing.T) {
+			disk, root := scanFixture(t, 1, scanBatchSize+1)
+			ctx := t.Context()
+			const prefix = "tree/组-000"
+			it, err := disk.ScanTree(ctx, prefix)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer it.Close()
+			for range scanBatchSize {
+				if _, err := it.Next(ctx); err != nil {
+					t.Fatal(err)
+				}
+			}
+			cancelled, cancel := context.WithCancel(ctx)
+			cancel()
+			if _, err := it.Next(cancelled); !errors.Is(err, context.Canceled) {
+				t.Fatal(err)
+			}
+			last := fmt.Sprintf("%s/item-%05d", prefix, scanBatchSize)
+			target := filepath.Join(root, last)
+			if change == "directory-link" || change == "replacement" {
+				target = filepath.Join(root, prefix)
+			}
+			if err := os.Rename(target, target+".saved"); err != nil {
+				t.Fatal(err)
+			}
+			want := filesystem.ErrNotFound
+			if change == "replacement" {
+				if err := os.Mkdir(target, 0700); err != nil {
+					t.Fatal(err)
+				}
+				want = filesystem.ErrInvalidPath
+			} else if change != "missing" {
+				if err := os.Symlink(target+".saved", target); err != nil {
+					t.Skip(err)
+				}
+				want = filesystem.ErrInvalidPath
+			}
+			if _, err := it.Next(ctx); !errors.Is(err, want) {
+				t.Fatalf("got %v, want %v", err, want)
+			}
+			if change != "missing" {
+				if err := os.Remove(target); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := os.Rename(target+".saved", target); err != nil {
+				t.Fatal(err)
+			}
+			if e, err := it.Next(ctx); err != nil || e.Path != last {
+				t.Fatal(e, err)
+			}
+			if _, err := it.Next(ctx); err != io.EOF {
+				t.Fatal(err)
+			}
+		})
 	}
 }

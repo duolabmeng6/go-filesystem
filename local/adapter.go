@@ -513,23 +513,26 @@ func (a *Adapter) listRoot(prefix string) (string, string, error) {
 	if err != nil {
 		return "", "", err
 	}
-	target := a.root
-	displayPrefix := ""
-	if normalized != "" {
-		target, err = a.existingPath(normalized)
-		if err != nil {
-			return "", "", err
-		}
-		info, err := os.Lstat(target)
-		if err != nil {
-			return "", "", mapLocalError(err)
-		}
-		if !info.IsDir() {
-			return "", "", fmt.Errorf("%w: list prefix is not a directory", filesystem.ErrInvalidPath)
-		}
-		displayPrefix = normalized
+	if normalized == "" {
+		return a.root, "", nil
 	}
-	return target, displayPrefix, nil
+	target, _, err := a.existingDirectory(normalized)
+	return target, normalized, err
+}
+
+func (a *Adapter) existingDirectory(normalized string) (string, os.FileInfo, error) {
+	target, err := a.existingPath(normalized)
+	if err != nil {
+		return "", nil, err
+	}
+	info, err := os.Lstat(target)
+	if err != nil {
+		return "", nil, mapLocalError(err)
+	}
+	if !info.IsDir() {
+		return "", nil, fmt.Errorf("%w: list prefix is not a directory", filesystem.ErrInvalidPath)
+	}
+	return target, info, nil
 }
 
 func (a *Adapter) listFlat(ctx context.Context, dir string, displayPrefix string, cursor string, pageSize int) ([]filesystem.Entry, error) {

@@ -39,9 +39,13 @@ func (r Request) Read(ctx context.Context, dir, prefix string, readDir func(stri
 		r.limit = 1000
 	}
 	it := walker{
-		req: r, stack: []frame{{dir: dir, prefix: prefix}},
-		read: func(_ context.Context, dir string) ([]os.FileInfo, error) { return readDir(dir) },
+		req: r,
+		read: func(_ context.Context, dir string) ([]os.FileInfo, BatchReader, error) {
+			items, err := readDir(dir)
+			return items, nil, err
+		},
 	}
+	it.stack = []frame{newFrame(dir, prefix, it.read)}
 	page := filesystem.Page{Items: []filesystem.Entry{}}
 	for {
 		entry, err := it.Next(ctx)
@@ -65,19 +69,38 @@ func (r Request) Read(ctx context.Context, dir, prefix string, readDir func(stri
 // ScanTree 从已校验的目录开始深度优先遍历。每层只读取一次，调用者结束时应关闭迭代器。
 // read 必须返回可原地排序的完整目录，不能用 io.EOF 表示读取失败。
 func ScanTree(dir, prefix string, read func(context.Context, string) ([]os.FileInfo, error)) filesystem.EntryIterator {
-	return &walker{req: Request{recursive: true}, stack: []frame{{dir: dir, prefix: prefix}}, read: read}
+	return ScanTreeBatches(dir, prefix, func(ctx context.Context, dir string) ([]os.FileInfo, BatchReader, error) {
+		items, err := read(ctx, dir)
+		return items, nil, err
+	})
+}
+
+// BatchReader 返回可原地排序的一批目录项及下一批读取函数，末批返回 nil 续读函数。
+// 各批名称范围必须严格递增，出错或取消时应允许从原位置重试。
+type BatchReader func(context.Context, string) ([]os.FileInfo, BatchReader, error)
+
+// ScanTreeBatches 按深度优先顺序遍历分批读取元数据的目录。
+func ScanTreeBatches(dir, prefix string, read BatchReader) filesystem.EntryIterator {
+	return &walker{req: Request{recursive: true}, stack: []frame{newFrame(dir, prefix, read)}, read: read}
 }
 
 type frame struct {
 	dir, prefix string
 	items       []os.FileInfo
-	loaded      bool
+	next        BatchReader
+}
+
+func newFrame(dir, prefix string, read BatchReader) frame {
+	if prefix != "" {
+		prefix += "/"
+	}
+	return frame{dir: dir, prefix: prefix, next: read}
 }
 
 type walker struct {
 	req       Request
 	stack     []frame
-	read      func(context.Context, string) ([]os.FileInfo, error)
+	read      BatchReader
 	firstSize int
 }
 
@@ -93,8 +116,8 @@ func (w *walker) Next(ctx context.Context) (filesystem.Entry, error) {
 			return filesystem.Entry{}, err
 		}
 		f := &w.stack[len(w.stack)-1]
-		if !f.loaded {
-			list, err := w.read(ctx, f.dir)
+		for len(f.items) == 0 && f.next != nil {
+			list, next, err := f.next(ctx, f.dir)
 			if errors.Is(err, io.EOF) {
 				return filesystem.Entry{}, io.ErrUnexpectedEOF
 			}
@@ -104,11 +127,8 @@ func (w *walker) Next(ctx context.Context) (filesystem.Entry, error) {
 			if err := ctx.Err(); err != nil {
 				return filesystem.Entry{}, err
 			}
-			if f.prefix != "" {
-				f.prefix += "/"
-			}
 			f.items = w.req.prepare(f.prefix, list)
-			f.loaded = true
+			f.next = next
 			if len(w.stack) == 1 {
 				w.firstSize = len(f.items)
 			}
@@ -131,7 +151,7 @@ func (w *walker) Next(ctx context.Context) (filesystem.Entry, error) {
 		}
 		isDir := v.IsDir()
 		if w.req.recursive && isDir && v.Mode()&os.ModeSymlink == 0 && (after || w.req.cursor == p || strings.HasPrefix(w.req.cursor, p+"/")) {
-			w.stack = append(w.stack, frame{dir: path.Join(f.dir, name), prefix: p})
+			w.stack = append(w.stack, newFrame(path.Join(f.dir, name), p, w.read))
 		}
 		if after {
 			kind := filesystem.EntryFile
