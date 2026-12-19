@@ -362,6 +362,17 @@ func (a *Adapter) ensureParent(ctx context.Context, p string) error {
 	}
 	return a.MakeDirectory(ctx, dir, filesystem.DirectoryOptions{})
 }
+
+// DirectoryCheckError 表示目录检查失败，本次 MakeDirectory 尚未发送任何 MKCOL。
+// Path 是检查失败的相对路径，可能是目标的父目录。
+type DirectoryCheckError struct {
+	Path  string
+	cause error
+}
+
+func (e *DirectoryCheckError) Error() string { return e.cause.Error() }
+func (e *DirectoryCheckError) Unwrap() error { return e.cause }
+
 func (a *Adapter) MakeDirectory(ctx context.Context, p string, o filesystem.DirectoryOptions) error {
 	if !o.Visibility.Valid() {
 		return filesystem.ErrInvalidVisibility
@@ -379,10 +390,10 @@ func (a *Adapter) MakeDirectory(ctx context.Context, p string, o filesystem.Dire
 			continue
 		}
 		if err != nil {
-			return err
+			return &DirectoryCheckError{Path: cur, cause: err}
 		}
 		if !info.IsDir {
-			return filesystem.ErrInvalidPath
+			return &DirectoryCheckError{Path: cur, cause: filesystem.ErrInvalidPath}
 		}
 		break
 	}

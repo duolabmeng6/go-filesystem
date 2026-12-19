@@ -124,3 +124,36 @@ func BenchmarkExistingDirectory(b *testing.B) {
 		})
 	}
 }
+
+func TestDirectoryCheckErrorOnlyBeforeMKCOL(t *testing.T) {
+	for _, denied := range []string{"/one/two", "/one", "MKCOL"} {
+		t.Run(denied, func(t *testing.T) {
+			var creates atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == "MKCOL" {
+					creates.Add(1)
+				}
+				if r.Method == "PROPFIND" && r.URL.Path != denied {
+					w.WriteHeader(http.StatusNotFound)
+					return
+				}
+				w.WriteHeader(http.StatusForbidden)
+			}))
+			defer server.Close()
+			base, _ := ParseURL(server.URL)
+			a := &Adapter{base: base, client: server.Client()}
+			err := a.MakeDirectory(t.Context(), "one/two", filesystem.DirectoryOptions{})
+			var check *DirectoryCheckError
+			if err == nil || !strings.Contains(err.Error(), "403") || errors.As(err, &check) != (denied != "MKCOL") {
+				t.Fatal(err)
+			}
+			if check != nil {
+				if check.Path != strings.TrimPrefix(denied, "/") || creates.Load() != 0 {
+					t.Fatal(check.Path, creates.Load())
+				}
+			} else if creates.Load() != 1 {
+				t.Fatal(creates.Load())
+			}
+		})
+	}
+}
