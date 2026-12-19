@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/duolabmeng6/go-filesystem"
@@ -728,8 +729,18 @@ func (a *Adapter) dirMode(visibility filesystem.Visibility) fs.FileMode {
 	return a.permissions.DirPrivate
 }
 
+type copyBlock [32 << 10]byte
+
+var copyBlocks = sync.Pool{New: func() any { return new(copyBlock) }}
+
 func copyWithContext(ctx context.Context, dst io.Writer, src io.Reader) (int64, error) {
-	buf := make([]byte, 32*1024)
+	block := copyBlocks.Get().(*copyBlock)
+	buf := block[:]
+	defer func() {
+		// Reader 可以将整块用作临时空间，即使只返回一个字节。
+		clear(buf)
+		copyBlocks.Put(block)
+	}()
 	var written int64
 	for {
 		if err := ctx.Err(); err != nil {
