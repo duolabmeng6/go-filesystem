@@ -60,7 +60,23 @@ func (r Request) Read(ctx context.Context, dir, prefix string, readDir func(stri
 				return name < boundary || (!r.recursive && name == boundary)
 			})
 		}
-		if !slices.IsSortedFunc(list, compareName) {
+		if r.limit == 1 && !r.recursive && r.cursor == "" && len(list) > 2 {
+			// 首页连接检测只消费第一项和用于判断续页的第二项。相同名称保留原顺序。
+			first, second := list[0], list[1]
+			if compareName(second, first) < 0 {
+				first, second = second, first
+			}
+			for _, item := range list[2:] {
+				if compareName(item, second) < 0 {
+					if compareName(item, first) < 0 {
+						first, second = item, first
+					} else {
+						second = item
+					}
+				}
+			}
+			list = []os.FileInfo{first, second}
+		} else if !slices.IsSortedFunc(list, compareName) {
 			slices.SortStableFunc(list, compareName)
 		}
 		if page.Items == nil {

@@ -120,6 +120,7 @@ func (a *Adapter) request(ctx context.Context, method, p string, body io.Reader,
 	}
 	if res.StatusCode == http.StatusMultiStatus && method != "PROPFIND" {
 		var result struct {
+			XMLName   xml.Name `xml:"multistatus"`
 			Responses []struct {
 				Status string `xml:"status"`
 			} `xml:"response"`
@@ -162,6 +163,7 @@ func completedResponse(method string, status int) bool {
 }
 
 type multistatus struct {
+	XMLName   xml.Name `xml:"multistatus"`
 	Responses []struct {
 		Href      string `xml:"href"`
 		Propstats []struct {

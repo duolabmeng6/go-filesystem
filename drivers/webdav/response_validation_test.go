@@ -137,3 +137,40 @@ func TestMutationRejectsAsynchronousAndPartialResponses(t *testing.T) {
 		}
 	}
 }
+
+func TestProbeRequiresMultistatusRoot(t *testing.T) {
+	for _, code := range []int{200, 207} {
+		for _, root := range []string{"html", "error", "response", "multistatus"} {
+			t.Run(fmt.Sprintf("%d/%s", code, root), func(t *testing.T) {
+				server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					w.WriteHeader(code)
+					fmt.Fprintf(w, "<D:%s xmlns:D='DAV:'>", root)
+					if r.Method == http.MethodDelete {
+						fmt.Fprint(w, "<D:response><D:status>HTTP/1.1 204 No Content</D:status></D:response>")
+					}
+					fmt.Fprintf(w, "</D:%s>", root)
+				}))
+				defer server.Close()
+				a, err := NewFactory()(t.Context(), filesystem.DiskConfig{Options: map[string]any{"url": server.URL + "/"}})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if code == http.StatusMultiStatus {
+					res, err := a.(*Adapter).request(t.Context(), http.MethodDelete, "item", nil, nil)
+					if err == nil {
+						res.Body.Close()
+					}
+					if (err == nil) != (root == "multistatus") {
+						t.Fatalf("delete: %v", err)
+					}
+				}
+				for _, size := range []int{1, 500} {
+					page, err := a.ListPage(t.Context(), "", filesystem.ListOptions{PageSize: size})
+					if (err == nil) != (root == "multistatus") || len(page.Items) != 0 || page.NextCursor != "" {
+						t.Fatalf("size=%d page=%+v err=%v", size, page, err)
+					}
+				}
+			})
+		}
+	}
+}
