@@ -4,8 +4,8 @@ import (
 	"context"
 	"fmt"
 	"os"
-	"path/filepath"
-	"runtime"
+	"slices"
+	"strings"
 
 	"github.com/duolabmeng6/go-filesystem"
 	"github.com/duolabmeng6/go-filesystem/listing"
@@ -26,15 +26,12 @@ func (a *Adapter) ScanTree(ctx context.Context, prefix string) (filesystem.Entry
 const scanBatchSize = 256
 
 func (a *Adapter) scanDirectory(ctx context.Context, parent string) ([]os.FileInfo, listing.BatchReader, error) {
-	dir, original, err := a.existingDirectory(parent)
+	dir, err := a.openScanDirectory(parent)
 	if err != nil {
 		return nil, nil, err
 	}
-	// Windows 的 Lstat 延迟获取文件 ID，必须在暂停前记录原目录身份。
-	if runtime.GOOS == "windows" && !os.SameFile(original, original) {
-		return nil, nil, fmt.Errorf("%w: cannot identify scan directory", filesystem.ErrInvalidPath)
-	}
-	entries, err := os.ReadDir(dir)
+	defer dir.Close()
+	entries, err := dir.ReadDir(-1)
 	if err != nil {
 		return nil, nil, mapLocalError(err)
 	}
@@ -46,17 +43,26 @@ func (a *Adapter) scanDirectory(ctx context.Context, parent string) ([]os.FileIn
 			return nil, nil, filesystem.ErrInvalidPath
 		}
 	}
+	// 多批续读时要核对目录身份。
+	var original os.FileInfo
+	if len(entries) > scanBatchSize {
+		original, err = dir.Stat()
+		if err != nil {
+			return nil, nil, mapLocalError(err)
+		}
+	}
+	slices.SortFunc(entries, func(x, y os.DirEntry) int { return strings.Compare(x.Name(), y.Name()) })
 	return a.scanBatch(ctx, dir, original, entries)
 }
 
-func (a *Adapter) scanBatch(ctx context.Context, dir string, original os.FileInfo, entries []os.DirEntry) ([]os.FileInfo, listing.BatchReader, error) {
+func (a *Adapter) scanBatch(ctx context.Context, dir *os.File, original os.FileInfo, entries []os.DirEntry) ([]os.FileInfo, listing.BatchReader, error) {
 	n := min(len(entries), scanBatchSize)
 	items := make([]os.FileInfo, n)
 	for i, entry := range entries[:n] {
 		if err := ctx.Err(); err != nil {
 			return nil, nil, err
 		}
-		info, err := os.Lstat(dir + string(filepath.Separator) + entry.Name())
+		info, err := scanItem(dir, entry.Name())
 		if err != nil {
 			return nil, nil, mapLocalError(err)
 		}
@@ -71,9 +77,14 @@ func (a *Adapter) scanBatch(ctx context.Context, dir string, original os.FileInf
 	rest := entries[n:]
 	return items, func(ctx context.Context, parent string) ([]os.FileInfo, listing.BatchReader, error) {
 		// 消费者可能暂停或遍历了子树，续读时重新检查根和各级目录。
-		dir, current, err := a.existingDirectory(parent)
+		dir, err := a.openScanDirectory(parent)
 		if err != nil {
 			return nil, nil, err
+		}
+		defer dir.Close()
+		current, err := dir.Stat()
+		if err != nil {
+			return nil, nil, mapLocalError(err)
 		}
 		if !os.SameFile(original, current) {
 			return nil, nil, fmt.Errorf("%w: directory replaced during scan", filesystem.ErrInvalidPath)
