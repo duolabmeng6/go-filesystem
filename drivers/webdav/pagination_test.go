@@ -108,3 +108,79 @@ func TestEveryCursorResumesAtExactSuffix(t *testing.T) {
 		}
 	}
 }
+
+func TestDirectoryPageRejectsAmbiguousMembers(t *testing.T) {
+	for _, bad := range []string{"/dav/root/%61", "/dav/root/z/z", "/dav/other/z", "/dav/root/a/"} {
+		t.Run(bad, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.WriteHeader(207)
+				fmt.Fprint(w, "<multistatus xmlns=\"DAV:\">")
+				for _, href := range []string{"/dav/root/a", "/dav/root/b", bad} {
+					fmt.Fprintf(w, "<response><href>%s</href><propstat><status>HTTP/1.1 200 OK</status><prop><resourcetype/></prop></propstat></response>", href)
+				}
+				fmt.Fprint(w, "</multistatus>")
+			}))
+			defer server.Close()
+			a, err := NewFactory()(t.Context(), filesystem.DiskConfig{Options: map[string]any{"url": server.URL + "/dav/"}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, recursive := range []bool{true, false} {
+				for _, size := range []int{1, 2, 4} {
+					page, err := a.ListPage(t.Context(), "root", filesystem.ListOptions{Recursive: recursive, PageSize: size})
+					if err == nil || len(page.Items) > 0 || page.NextCursor != "" {
+						t.Errorf("size=%d recursive=%t returned ambiguous page %+v err=%v", size, recursive, page, err)
+					}
+				}
+			}
+		})
+	}
+}
+
+func TestChangingPageSizePreservesWebDAVEntries(t *testing.T) {
+	const modified = "Thu, 01 Jan 2026 00:00:00 GMT"
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/dav/root" || r.Header.Get("Depth") != "1" {
+			t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
+		}
+		w.WriteHeader(207)
+		fmt.Fprint(w, `<multistatus xmlns="DAV:">`)
+		for i := 12; i >= 0; i-- {
+			fmt.Fprintf(w, `<response><href>/dav/root/%%E7%%94%%B2-%02d</href><propstat><prop><resourcetype/><getcontentlength>%d</getcontentlength><getlastmodified>%s</getlastmodified></prop><status>HTTP/1.1 200 OK</status></propstat></response>`, i, i, modified)
+		}
+		fmt.Fprint(w, "</multistatus>")
+	}))
+	defer server.Close()
+	a, err := NewFactory()(t.Context(), filesystem.DiskConfig{Options: map[string]any{"url": server.URL + "/dav/"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	scoped, err := filesystem.Scoped(filesystem.ReadOnly(a), "root")
+	if err != nil {
+		t.Fatal(err)
+	}
+	disk := filesystem.NewDisk(scoped)
+	for first := 1; first <= 13; first++ {
+		opts := []filesystem.ListOption{filesystem.WithPageSize(first)}
+		offset := 0
+		for {
+			page, err := disk.ListPage(t.Context(), "", opts...)
+			if err != nil || len(page.Items) == 0 {
+				t.Fatalf("first %d offset %d: %+v %v", first, offset, page, err)
+			}
+			for _, entry := range page.Items {
+				if entry.Path != fmt.Sprintf("甲-%02d", offset) || entry.Type != filesystem.EntryFile || entry.Size != int64(offset) || entry.LastModified.UTC().Format(http.TimeFormat) != modified {
+					t.Fatalf("offset %d: %+v", offset, entry)
+				}
+				offset++
+			}
+			if page.NextCursor == "" {
+				break
+			}
+			opts = []filesystem.ListOption{filesystem.WithPageSize(2 * first), filesystem.WithCursor(page.NextCursor)}
+		}
+		if offset != 13 {
+			t.Fatalf("first %d got %d", first, offset)
+		}
+	}
+}

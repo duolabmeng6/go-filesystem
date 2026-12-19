@@ -3,7 +3,6 @@ package webdav
 import (
 	"bytes"
 	"context"
-	"encoding/base64"
 	"encoding/xml"
 	"errors"
 	"fmt"
@@ -12,15 +11,14 @@ import (
 	"net/url"
 	"os"
 	"path"
-	"sort"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/duolabmeng6/go-filesystem"
 	"github.com/duolabmeng6/go-filesystem/internal/objectread"
-	"github.com/duolabmeng6/go-filesystem/internal/pathorder"
 	"github.com/duolabmeng6/go-filesystem/internal/uploadbody"
+	"github.com/duolabmeng6/go-filesystem/listing"
 )
 
 // ErrCollectionNameTooLong 表示服务端明确拒绝过长的集合名。
@@ -434,72 +432,59 @@ func (a *Adapter) transfer(ctx context.Context, method, src, dst string) error {
 }
 func (a *Adapter) Copy(ctx context.Context, s, d string) error { return a.transfer(ctx, "COPY", s, d) }
 func (a *Adapter) Move(ctx context.Context, s, d string) error { return a.transfer(ctx, "MOVE", s, d) }
+
+// davChild 将已验证的相对名称交给与 SMB、SFTP 相同的分页遍历器。
+type davChild struct{ *filesystem.FileInfo }
+
+func (f davChild) Name() string       { return f.Path }
+func (f davChild) Size() int64        { return f.FileInfo.Size }
+func (f davChild) ModTime() time.Time { return f.LastModified }
+func (f davChild) IsDir() bool        { return f.FileInfo.IsDir }
+func (f davChild) Mode() os.FileMode {
+	if f.IsDir() {
+		return os.ModeDir
+	}
+	return 0
+}
+func (f davChild) Sys() any { return nil }
+
 func (a *Adapter) ListPage(ctx context.Context, p string, o filesystem.ListOptions) (filesystem.Page, error) {
-	n, e := filesystem.NormalizePath(p)
-	if e != nil {
-		return filesystem.Page{}, e
+	dir, err := filesystem.NormalizePath(p)
+	if err != nil {
+		return filesystem.Page{}, err
 	}
-	cursor := ""
-	if o.Cursor != "" {
-		b, e := base64.RawURLEncoding.DecodeString(o.Cursor)
-		if e != nil {
-			return filesystem.Page{}, filesystem.ErrInvalidPath
+	req, err := listing.New(o)
+	if err != nil {
+		return filesystem.Page{}, filesystem.ErrInvalidPath
+	}
+	return req.Read(ctx, dir, dir, func(parent string) ([]os.FileInfo, error) {
+		items, err := a.propfind(ctx, parent, "1")
+		if err != nil {
+			return nil, err
 		}
-		cursor = string(b)
-	}
-	limit := o.PageSize
-	if limit <= 0 {
-		limit = 1000
-	}
-	all := []filesystem.Entry{}
-	var walk func(string) error
-	walk = func(dir string) error {
-		items, e := a.propfind(ctx, dir, "1")
-		if e != nil {
-			return e
+		prefix := parent
+		if prefix != "" {
+			prefix += "/"
 		}
-		sort.Slice(items, func(i, j int) bool { return items[i].Path < items[j].Path })
-		for _, v := range items {
-			if v.Path == dir {
+		// 游标只包含路径。必须在截取页面前排除重复键和不属于本层的成员。
+		seen := make(map[string]struct{}, len(items))
+		children := make([]os.FileInfo, 0, len(items))
+		for i := range items {
+			item := &items[i]
+			if item.Path == parent {
 				continue
 			}
-			if path.Dir(v.Path) != dir && !(dir == "" && path.Dir(v.Path) == ".") {
-				return fmt.Errorf("webdav response contains unexpected path")
+			name, ok := strings.CutPrefix(item.Path, prefix)
+			if !ok || name == "" || strings.Contains(name, "/") {
+				return nil, fmt.Errorf("webdav response contains unexpected path")
 			}
-			order := pathorder.Compare(v.Path, cursor)
-			// In depth-first order only a cursor ancestor can contain later
-			// descendants when its own path sorts strictly before the cursor.
-			if order < 0 && !strings.HasPrefix(cursor, v.Path+"/") {
-				continue
+			if _, exists := seen[name]; exists {
+				return nil, fmt.Errorf("webdav response contains duplicate path")
 			}
-			if order > 0 {
-				kind := filesystem.EntryFile
-				if v.IsDir {
-					kind = filesystem.EntryDirectory
-				}
-				all = append(all, filesystem.Entry{Path: v.Path, Type: kind, Size: v.Size, LastModified: v.LastModified})
-				if len(all) > limit {
-					return nil
-				}
-			}
-			if o.Recursive && v.IsDir {
-				if e = walk(v.Path); e != nil {
-					return e
-				}
-				if len(all) > limit {
-					return nil
-				}
-			}
+			seen[name] = struct{}{}
+			item.Path = name
+			children = append(children, davChild{item})
 		}
-		return nil
-	}
-	if e = walk(n); e != nil {
-		return filesystem.Page{}, e
-	}
-	out := filesystem.Page{Items: all}
-	if len(all) > limit {
-		out.Items = all[:limit]
-		out.NextCursor = base64.RawURLEncoding.EncodeToString([]byte(out.Items[len(out.Items)-1].Path))
-	}
-	return out, nil
+		return children, nil
+	})
 }
