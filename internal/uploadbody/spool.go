@@ -26,9 +26,31 @@ func (s stream) Read(p []byte) (int, error) {
 	return n, err
 }
 
+// TakeUploadBytes transfers the entire remaining payload to the caller.
+// The slice must stay immutable until the upload ends. A nil slice with
+// no error leaves the reader untouched and requests normal streaming.
+type bufferedUpload interface {
+	TakeUploadBytes() ([]byte, error)
+}
+
 // Spool buffers at most memoryLimit+1 bytes of payload before switching to disk.
 // The caller owns the returned cleanup function, but never the source reader.
 func Spool(ctx context.Context, source io.Reader, pattern string) (io.ReadSeeker, int64, func(), error) {
+	if buffered, ok := source.(bufferedUpload); ok {
+		if err := ctx.Err(); err != nil {
+			return nil, 0, nil, err
+		}
+		data, err := buffered.TakeUploadBytes()
+		if err != nil {
+			return nil, 0, nil, err
+		}
+		if err := ctx.Err(); err != nil {
+			return nil, 0, nil, err
+		}
+		if data != nil {
+			return bytes.NewReader(data), int64(len(data)), func() {}, nil
+		}
+	}
 	r := stream{ctx, source}
 	var prefix bytes.Buffer
 	n, err := prefix.ReadFrom(io.LimitReader(r, memoryLimit+1))

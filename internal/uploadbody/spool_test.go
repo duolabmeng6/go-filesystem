@@ -68,3 +68,56 @@ func TestSpoolBoundary(t *testing.T) {
 type endReader func() error
 
 func (f endReader) Read([]byte) (int, error) { return 0, f() }
+
+type staged struct {
+	io.Reader
+	take func() ([]byte, error)
+}
+
+func (s staged) TakeUploadBytes() ([]byte, error) { return s.take() }
+
+func TestStagedReplay(t *testing.T) {
+	for _, n := range []int{0, memoryLimit, memoryLimit + 1, 256 << 10} {
+		data := bytes.Repeat([]byte{'x'}, n)
+		for _, enabled := range []bool{true, false} {
+			src := staged{bytes.NewReader(data), func() ([]byte, error) {
+				if enabled {
+					return data, nil
+				}
+				return nil, nil
+			}}
+			body, size, cleanup, err := Spool(t.Context(), src, "staged-*")
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, file := body.(*os.File)
+			if file != (!enabled && n > memoryLimit) || size != int64(n) {
+				t.Errorf("enabled=%t len=%d file=%t size=%d", enabled, n, file, size)
+			}
+			for range 2 {
+				if _, err := body.Seek(0, io.SeekStart); err != nil {
+					t.Fatal(err)
+				}
+				if got, err := io.ReadAll(body); err != nil || !bytes.Equal(data, got) {
+					t.Errorf("read %d: %v", len(got), err)
+				}
+			}
+			cleanup()
+		}
+	}
+	for _, want := range []error{io.ErrUnexpectedEOF, context.Canceled} {
+		ctx, cancel := context.WithCancel(t.Context())
+		src := staged{nil, func() ([]byte, error) {
+			if want == context.Canceled {
+				cancel()
+				return []byte("aborted"), nil
+			}
+			return nil, want
+		}}
+		body, _, cleanup, err := Spool(ctx, src, "staged-*")
+		cancel()
+		if !errors.Is(err, want) || body != nil || cleanup != nil {
+			t.Fatalf("expected %v, got %v", want, err)
+		}
+	}
+}
