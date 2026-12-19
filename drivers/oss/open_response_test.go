@@ -15,7 +15,7 @@ import (
 )
 
 func TestOpenSDKRejectsIncompleteResponses(t *testing.T) {
-	objecttest.FullRead(t, "text/markdown", func(t *testing.T, endpoint string, client *http.Client) filesystem.Adapter {
+	objecttest.DownloadResponses(t, "text/markdown", func(t *testing.T, endpoint string, client *http.Client) filesystem.Adapter {
 		a, err := New(Config{Bucket: "test", Region: "cn-hangzhou", Endpoint: endpoint, UsePathStyle: true, AccessKeyID: "test", AccessKeySecret: "test", HTTPClient: client})
 		if err != nil {
 			t.Fatal(err)

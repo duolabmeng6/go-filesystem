@@ -30,10 +30,11 @@ func (tr *transport) RoundTrip(r *http.Request) (*http.Response, error) {
 	return res, err
 }
 
-// FullRead checks complete and empty responses, including a contradictory
+// DownloadResponses checks complete and empty responses, including a contradictory
 // Content-Range header on an otherwise successful status.
-func FullRead(t *testing.T, wantType string, create func(*testing.T, string, *http.Client) filesystem.Adapter) {
+func DownloadResponses(t *testing.T, wantType string, create func(*testing.T, string, *http.Client) filesystem.Adapter) {
 	t.Helper()
+	RangeRead(t, create)
 	t.Run("stream metadata", func(t *testing.T) {
 		var requests atomic.Int32
 		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

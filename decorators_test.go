@@ -36,3 +36,56 @@ func TestReadOnlyBlocksWritesButKeepsReads(t *testing.T) {
 		t.Fatalf("expected read only, got %v", err)
 	}
 }
+
+type rangeRecorder struct {
+	Adapter
+	key string
+}
+
+func (a *rangeRecorder) OpenRange(_ context.Context, key string, _ ByteRange) (RangeResponse, error) {
+	a.key = key
+	return RangeResponse{}, ErrNotFound
+}
+
+type opaqueRangeWrapper struct{ Adapter }
+
+func (w opaqueRangeWrapper) Unwrap() Adapter { return w.Adapter }
+
+func TestRangeScopeAndWrapperBoundaries(t *testing.T) {
+	base := &rangeRecorder{Adapter: newMemoryAdapter()}
+	first, err := Scoped(base, "tenant")
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := Scoped(ReadOnly(first), "docs")
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := ByteRange{Start: 0, Length: 1, Size: 1}
+	for _, adapter := range []Adapter{second, ReadOnly(second)} {
+		disk := NewDisk(adapter)
+		base.key = ""
+		if !disk.SupportsRange() {
+			t.Fatal("range unavailable")
+		}
+		if _, err := disk.OpenRange(t.Context(), "../escape", r); !errors.Is(err, ErrInvalidPath) || base.key != "" {
+			t.Fatalf("escape %q %v", base.key, err)
+		}
+		if _, err := disk.OpenRange(t.Context(), "a.txt", r); !errors.Is(err, ErrNotFound) || base.key != "tenant/docs/a.txt" {
+			t.Fatalf("scope %q %v", base.key, err)
+		}
+		if err := disk.Put(t.Context(), "a.txt", nil); !errors.Is(err, ErrReadOnly) {
+			t.Fatalf("read-only: %v", err)
+		}
+	}
+	base.key = ""
+	for _, adapter := range []Adapter{opaqueRangeWrapper{base}, ReadOnly(opaqueRangeWrapper{base}), newMemoryAdapter()} {
+		disk := NewDisk(adapter)
+		if disk.SupportsRange() {
+			t.Fatal("must not bypass wrapper")
+		}
+		if _, err := disk.OpenRange(t.Context(), "file", r); !errors.Is(err, ErrUnsupported) || base.key != "" {
+			t.Fatalf("unsupported %q %v", base.key, err)
+		}
+	}
+}

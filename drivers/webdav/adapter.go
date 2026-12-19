@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/duolabmeng6/go-filesystem"
+	"github.com/duolabmeng6/go-filesystem/internal/objectread"
 	"github.com/duolabmeng6/go-filesystem/internal/pathorder"
 	"github.com/duolabmeng6/go-filesystem/internal/uploadbody"
 )
@@ -111,6 +112,10 @@ func (a *Adapter) request(ctx context.Context, method, p string, body io.Reader,
 			return nil, fmt.Errorf("webdav request: HTTP %d", res.StatusCode)
 		}
 	}
+	if method == http.MethodGet && headers["Range"] != "" {
+		// OpenRange validates the actual range and declared length.
+		return res, nil
+	}
 	if !completedResponse(method, res.StatusCode) || method == http.MethodGet && res.Header.Get("Content-Range") != "" {
 		res.Body.Close()
 		return nil, fmt.Errorf("webdav %s: unexpected HTTP %d response", method, res.StatusCode)
@@ -142,7 +147,7 @@ func (a *Adapter) request(ctx context.Context, method, p string, body io.Reader,
 }
 
 // An accepted asynchronous operation does not confirm that a write completed.
-// GET is always a full read: this adapter never sends a Range request.
+// Explicit byte ranges are checked separately in OpenRange.
 func completedResponse(method string, status int) bool {
 	switch method {
 	case http.MethodGet:
@@ -284,6 +289,25 @@ func (a *Adapter) Open(ctx context.Context, p string) (io.ReadCloser, error) {
 	}
 	return res.Body, nil
 }
+
+// OpenRange 读取单段内容，服务端忽略 Range 时保留完整响应。
+func (a *Adapter) OpenRange(ctx context.Context, p string, r filesystem.ByteRange) (filesystem.RangeResponse, error) {
+	header, err := r.Header()
+	if err != nil {
+		return filesystem.RangeResponse{}, err
+	}
+	res, err := a.request(ctx, http.MethodGet, p, nil, map[string]string{"Range": header})
+	if err != nil {
+		return filesystem.RangeResponse{}, err
+	}
+	var actual *string
+	if values := res.Header.Values("Content-Range"); len(values) > 0 {
+		value := strings.Join(values, ",")
+		actual = &value
+	}
+	return objectread.Response("webdav", res.Body, res.StatusCode, actual, "", res.ContentLength, &r)
+}
+
 func (a *Adapter) Write(ctx context.Context, p string, r io.Reader, o filesystem.WriteOptions) error {
 	n, e := filesystem.NormalizePath(p)
 	if e != nil || n == "" || r == nil {

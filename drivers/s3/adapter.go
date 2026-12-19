@@ -109,26 +109,44 @@ func (a *Adapter) Open(ctx context.Context, path string) (io.ReadCloser, error) 
 
 // OpenWithContentType 返回同一次 GetObject 的原始流和对象类型。
 func (a *Adapter) OpenWithContentType(ctx context.Context, path string) (io.ReadCloser, string, error) {
+	result, err := a.getObject(ctx, path, nil)
+	return result.Body, result.ContentType, err
+}
+
+// OpenRange 读取单个字节范围，校验服务端实际返回的区间。
+func (a *Adapter) OpenRange(ctx context.Context, path string, r filesystem.ByteRange) (filesystem.RangeResponse, error) {
+	return a.getObject(ctx, path, &r)
+}
+
+func (a *Adapter) getObject(ctx context.Context, path string, requested *filesystem.ByteRange) (filesystem.RangeResponse, error) {
 	if err := ctx.Err(); err != nil {
-		return nil, "", err
+		return filesystem.RangeResponse{}, err
 	}
-	output, err := a.client.GetObject(ctx, &awss3.GetObjectInput{Bucket: &a.bucket, Key: &path}, func(options *awss3.Options) {
+	var header *string
+	if requested != nil {
+		value, err := requested.Header()
+		if err != nil {
+			return filesystem.RangeResponse{}, err
+		}
+		header = &value
+	}
+	output, err := a.client.GetObject(ctx, &awss3.GetObjectInput{Bucket: &a.bucket, Key: &path, Range: header}, func(options *awss3.Options) {
 		options.APIOptions = append(options.APIOptions, awsmiddleware.AddRawResponseToMetadata)
 	})
 	if err != nil {
 		if output != nil && output.Body != nil {
 			_ = output.Body.Close()
 		}
-		return nil, "", mapError(err)
+		return filesystem.RangeResponse{}, mapError(err)
 	}
 	if output == nil {
-		return nil, "", fmt.Errorf("s3: empty GetObject response")
+		return filesystem.RangeResponse{}, fmt.Errorf("s3: empty GetObject response")
 	}
 	status := 0
 	if response, ok := awsmiddleware.GetRawResponse(output.ResultMetadata).(*smithyhttp.Response); ok && response != nil && response.Response != nil {
 		status = response.StatusCode
 	}
-	return objectread.Full("s3", output.Body, status, output.ContentRange, output.ContentType)
+	return objectread.Response("s3", output.Body, status, output.ContentRange, objectread.Type(output.ContentType), aws.ToInt64(output.ContentLength), requested)
 }
 
 func (a *Adapter) Delete(ctx context.Context, path string) error {

@@ -66,23 +66,41 @@ func (a *Adapter) Open(ctx context.Context, path string) (io.ReadCloser, error) 
 
 // OpenWithContentType 返回同一次 GetObject 的原始流和对象类型。
 func (a *Adapter) OpenWithContentType(ctx context.Context, path string) (io.ReadCloser, string, error) {
+	result, err := a.getObject(ctx, path, nil)
+	return result.Body, result.ContentType, err
+}
+
+// OpenRange 读取单个字节范围，校验服务端实际返回的区间。
+func (a *Adapter) OpenRange(ctx context.Context, path string, r filesystem.ByteRange) (filesystem.RangeResponse, error) {
+	return a.getObject(ctx, path, &r)
+}
+
+func (a *Adapter) getObject(ctx context.Context, path string, requested *filesystem.ByteRange) (filesystem.RangeResponse, error) {
 	if err := ctx.Err(); err != nil {
-		return nil, "", err
+		return filesystem.RangeResponse{}, err
+	}
+	var header *string
+	if requested != nil {
+		value, err := requested.Header()
+		if err != nil {
+			return filesystem.RangeResponse{}, err
+		}
+		header = &value
 	}
 	result, err := a.client.GetObject(ctx, &aliyunoss.GetObjectRequest{
 		Bucket: aliyunoss.Ptr(a.bucket),
-		Key:    aliyunoss.Ptr(path),
+		Key:    aliyunoss.Ptr(path), Range: header,
 	})
 	if err != nil {
 		if result != nil && result.Body != nil {
 			_ = result.Body.Close()
 		}
-		return nil, "", mapError(err)
+		return filesystem.RangeResponse{}, mapError(err)
 	}
 	if result == nil {
-		return nil, "", fmt.Errorf("oss: empty GetObject response")
+		return filesystem.RangeResponse{}, fmt.Errorf("oss: empty GetObject response")
 	}
-	return objectread.Full("oss", result.Body, result.StatusCode, result.ContentRange, result.ContentType)
+	return objectread.Response("oss", result.Body, result.StatusCode, result.ContentRange, objectread.Type(result.ContentType), result.ContentLength, requested)
 }
 
 func (a *Adapter) Delete(ctx context.Context, path string) error {

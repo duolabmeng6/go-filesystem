@@ -14,7 +14,7 @@ import (
 )
 
 func TestFullReadRejectsPartialResponse(t *testing.T) {
-	objecttest.FullRead(t, "", func(t *testing.T, endpoint string, client *http.Client) filesystem.Adapter {
+	objecttest.DownloadResponses(t, "", func(t *testing.T, endpoint string, client *http.Client) filesystem.Adapter {
 		base, err := ParseURL(endpoint + "/dav/")
 		if err != nil {
 			t.Fatal(err)

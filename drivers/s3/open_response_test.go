@@ -17,7 +17,7 @@ import (
 )
 
 func TestOpenSDKRejectsIncompleteResponses(t *testing.T) {
-	objecttest.FullRead(t, "text/markdown", func(t *testing.T, endpoint string, client *http.Client) filesystem.Adapter {
+	objecttest.DownloadResponses(t, "text/markdown", func(t *testing.T, endpoint string, client *http.Client) filesystem.Adapter {
 		sdk := awss3.NewFromConfig(aws.Config{Region: "us-east-1", Credentials: credentials.NewStaticCredentialsProvider("test", "test", ""), HTTPClient: client}, func(o *awss3.Options) {
 			o.BaseEndpoint = aws.String(endpoint)
 			o.UsePathStyle = true

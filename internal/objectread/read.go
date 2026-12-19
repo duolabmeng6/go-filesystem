@@ -1,24 +1,31 @@
-// Package objectread validates full object responses from OSS and S3.
+// Package objectread validates object download responses.
 package objectread
 
 import (
 	"fmt"
 	"io"
 	"net/http"
+
+	"github.com/duolabmeng6/go-filesystem"
 )
 
-// Full returns the unwrapped SDK stream so optional capabilities remain intact.
-func Full(driver string, body io.ReadCloser, status int, contentRange, contentType *string) (io.ReadCloser, string, error) {
-	if contentRange != nil || (status != 0 && status != http.StatusOK && status != http.StatusNonAuthoritativeInfo) {
-		if body != nil {
-			_ = body.Close()
-		}
-		return nil, "", fmt.Errorf("%s: unexpected partial or incomplete GetObject response (status %d)", driver, status)
-	}
+// Response preserves the original SDK stream. Only an explicit range request
+// may receive a partial body, and only for the exact interval requested.
+func Response(driver string, body io.ReadCloser, status int, contentRange *string, contentType string, length int64, requested *filesystem.ByteRange) (filesystem.RangeResponse, error) {
 	if body == nil {
-		return nil, "", fmt.Errorf("%s: GetObject response has no body", driver)
+		return filesystem.RangeResponse{}, fmt.Errorf("%s: download response has no body", driver)
 	}
-	return body, Type(contentType), nil
+	partial := status == http.StatusPartialContent
+	valid := contentRange == nil && (status == http.StatusOK || status == http.StatusNonAuthoritativeInfo || status == 0 && requested == nil)
+	if partial && requested != nil && contentRange != nil {
+		want := fmt.Sprintf("bytes %d-%d/%d", requested.Start, requested.Start+requested.Length-1, requested.Size)
+		valid = *contentRange == want && length == requested.Length
+	}
+	if !valid {
+		_ = body.Close()
+		return filesystem.RangeResponse{}, fmt.Errorf("%s: unexpected partial or incomplete download response (status %d)", driver, status)
+	}
+	return filesystem.RangeResponse{Body: body, ContentType: contentType, Partial: partial}, nil
 }
 
 func Type(value *string) string {
