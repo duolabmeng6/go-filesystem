@@ -1,10 +1,12 @@
 package oss
 
 import (
+	"compress/gzip"
 	"context"
 	"errors"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -51,5 +53,33 @@ func TestOpenRejectsMissingBody(t *testing.T) {
 		if err == nil || body != nil {
 			t.Fatalf("length %d: expected error, got body %v, err %v", length, body, err)
 		}
+	}
+}
+
+func TestOpenWithInfoPreservesLengthWhenServerNegotiatesGzip(t *testing.T) {
+	const content = "a text response that can be compressed"
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.Contains(r.Header.Get("Accept-Encoding"), "gzip") {
+			w.Header().Set("Content-Encoding", "gzip")
+			zipped := gzip.NewWriter(w)
+			_, _ = io.WriteString(zipped, content)
+			_ = zipped.Close()
+			return
+		}
+		_, _ = io.WriteString(w, content)
+	}))
+	defer server.Close()
+	a, err := New(Config{Bucket: "test", Region: "cn-hangzhou", Endpoint: server.URL, UsePathStyle: true, AccessKeyID: "test", AccessKeySecret: "test", HTTPClient: server.Client()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	result, info, err := a.OpenWithInfo(t.Context(), "file.txt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer result.Body.Close()
+	body, err := io.ReadAll(result.Body)
+	if err != nil || string(body) != content || info.Size != int64(len(body)) {
+		t.Fatalf("bytes=%d metadata=%d err=%v", len(body), info.Size, err)
 	}
 }

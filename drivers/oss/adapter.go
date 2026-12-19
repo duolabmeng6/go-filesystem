@@ -95,7 +95,10 @@ func (a *Adapter) getObject(ctx context.Context, path string, requested *filesys
 	}
 	result, err := a.client.GetObject(ctx, &aliyunoss.GetObjectRequest{
 		Bucket: aliyunoss.Ptr(a.bucket),
-		Key:    aliyunoss.Ptr(path), Range: header,
+		Key:    aliyunoss.Ptr(path),
+		Range:  header,
+		// 禁用传输层自动 gzip，保留对象字节和原始 Content-Length。
+		RequestCommon: aliyunoss.RequestCommon{Headers: map[string]string{"Accept-Encoding": "identity"}},
 	})
 	if err != nil {
 		if result != nil && result.Body != nil {
