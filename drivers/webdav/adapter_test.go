@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/duolabmeng6/go-filesystem"
 	"github.com/duolabmeng6/go-filesystem/filesystemtest"
@@ -115,5 +116,26 @@ func TestRejectsInvalidAddressAndPartialFailure(t *testing.T) {
 	_, err = adapter.(*Adapter).request(context.Background(), "DELETE", "file", nil, nil)
 	if err == nil {
 		t.Fatal("partial failure was reported as success")
+	}
+}
+
+func TestFactoryTransportKeepsRedirectPolicy(t *testing.T) {
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/root/doc" {
+			t.Error("followed redirect")
+		}
+		http.Redirect(w, r, "/other", http.StatusFound)
+	}))
+	defer server.Close()
+	client := server.Client()
+	a, err := NewFactoryWithTransport(client.Transport)(t.Context(), filesystem.DiskConfig{Options: map[string]any{"url": server.URL + "/root/"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if a.(*Adapter).client.Timeout != 2*time.Minute {
+		t.Fatal("unexpected timeout")
+	}
+	if _, err := a.Open(t.Context(), "doc"); err == nil || !strings.Contains(err.Error(), "302") {
+		t.Fatalf("redirect error: %v", err)
 	}
 }

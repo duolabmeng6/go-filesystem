@@ -43,13 +43,18 @@ func ParseURL(raw string) (*url.URL, error) {
 	return u, nil
 }
 func NewFactory() filesystem.DriverFactory {
+	return NewFactoryWithTransport(nil)
+}
+
+// NewFactoryWithTransport 使用指定连接池，保留超时和拒绝重定向的规则。nil 使用默认连接池。
+func NewFactoryWithTransport(transport http.RoundTripper) filesystem.DriverFactory {
 	return func(_ context.Context, cfg filesystem.DiskConfig) (filesystem.Adapter, error) {
 		get := func(k string) string { v, _ := cfg.Options[k].(string); return v }
 		u, err := ParseURL(get("url"))
 		if err != nil {
 			return nil, err
 		}
-		return &Adapter{base: u, username: get("username"), password: get("password"), client: &http.Client{Timeout: 2 * time.Minute, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}, nil
+		return &Adapter{base: u, username: get("username"), password: get("password"), client: &http.Client{Transport: transport, Timeout: 2 * time.Minute, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}, nil
 	}
 }
 func (a *Adapter) Capabilities() filesystem.CapabilitySet {

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"sort"
 	"strings"
@@ -662,4 +663,29 @@ func (m *mockClient) Presign(ctx context.Context, request any, optFns ...func(*a
 
 func serviceError(status int, code string) error {
 	return &aliyunoss.ServiceError{StatusCode: status, Code: code}
+}
+
+func TestFactorySharesHTTPClient(t *testing.T) {
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != "GET" || r.URL.Path != "/bucket/doc" {
+			t.Errorf("unexpected %s %s", r.Method, r.URL.Path)
+		}
+		io.WriteString(w, "ok")
+	}))
+	defer server.Close()
+	factory := NewFactoryWithHTTPClient(server.Client())
+	for range 2 {
+		a, err := factory(t.Context(), filesystem.DiskConfig{Root: "bucket", Options: map[string]any{"endpoint": server.URL, "region": "cn-hangzhou", "use_path_style": true}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		body, err := a.Open(t.Context(), "doc")
+		if err != nil {
+			t.Fatal(err)
+		}
+		data, err := io.ReadAll(body)
+		if err := errors.Join(err, body.Close()); err != nil || string(data) != "ok" {
+			t.Fatalf("%q %v", data, err)
+		}
+	}
 }

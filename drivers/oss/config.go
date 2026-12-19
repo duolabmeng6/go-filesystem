@@ -106,11 +106,17 @@ func NewDisk(config Config) (*filesystem.Disk, error) {
 }
 
 func NewFactory() filesystem.DriverFactory {
+	return NewFactoryWithHTTPClient(nil)
+}
+
+// NewFactoryWithHTTPClient 让同一工厂创建的 OSS 盘复用指定客户端。nil 沿用默认客户端。
+func NewFactoryWithHTTPClient(client oss.HTTPClient) filesystem.DriverFactory {
 	return func(ctx context.Context, config filesystem.DiskConfig) (filesystem.Adapter, error) {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
 		ossConfig := Config{
+			HTTPClient: client,
 			Bucket:     stringOption(config.Options, "bucket"),
 			Region:     stringOption(config.Options, "region"),
 			Endpoint:   stringOption(config.Options, "endpoint"),
