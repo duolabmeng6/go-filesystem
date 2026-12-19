@@ -46,13 +46,57 @@ func prefetchDirectories(ctx context.Context, disk *filesystem.Disk, root, curso
 			dirs++
 		}
 	}
-	// A resumed delimiter listing still requires a recursive scan from the
-	// beginning. Avoid paying for that scan for a short final suffix.
-	if dirs < minPrefetchDirectories || (cursor != "" && current.NextCursor == "" && dirs < defaultPageSize/2) {
+	if dirs < minPrefetchDirectories {
 		return nil, false, nil
+	}
+	if cursor != "" && current.NextCursor == "" && dirs < defaultPageSize/2 {
+		current.Items = current.Items[offset:]
+		name := firstDirectory(root, current.Items)
+		if name == "" {
+			return nil, false, nil
+		}
+		ctx = context.WithValue(ctx, tailStart{}, name)
 	}
 	pages, err := fetchTree(ctx, disk, root, cursor, current)
 	return pages, true, err
+}
+
+type tailStart struct{}
+
+// StartAfter attaches the scoped prefix only after disk decorators have run.
+func StartAfter(ctx context.Context, prefix string) *string {
+	name, ok := ctx.Value(tailStart{}).(string)
+	if !ok {
+		return nil
+	}
+	key := prefix + name
+	return &key
+}
+
+// A bare name precedes both its marker and all descendants, even for a and a.b.
+func firstDirectory(root string, items []filesystem.Entry) string {
+	prefix, _ := Parameters(root, defaultPageSize)
+	first := ""
+	for _, item := range items {
+		if item.Type != filesystem.EntryDirectory {
+			continue
+		}
+		name, ok := strings.CutPrefix(item.Path, prefix)
+		clean, err := filesystem.NormalizePath(name)
+		if !ok || err != nil || name == "" || name != clean || strings.Contains(name, "/") {
+			return ""
+		}
+		if first == "" || name < first {
+			first = name
+		}
+	}
+	return first
+}
+
+var ErrStartAfterUnsupported = errors.New("objectlist: start-after unsupported")
+
+func UnsupportedStartAfter(status int) bool {
+	return status == http.StatusBadRequest || status == http.StatusNotImplemented
 }
 
 func fetchTree(ctx context.Context, disk *filesystem.Disk, root, cursor string, current filesystem.Page) (map[string]filesystem.Page, error) {
@@ -60,7 +104,12 @@ func fetchTree(ctx context.Context, disk *filesystem.Disk, root, cursor string, 
 	// Only use a complete enumeration. Cap speculative work even on empty pages.
 	var flat filesystem.Page
 	seen := make(map[string]struct{})
-	for range maxPrefetchPages {
+	limit := maxPrefetchPages
+	_, tail := ctx.Value(tailStart{}).(string)
+	if tail {
+		limit = 1
+	}
+	for range limit {
 		page, err := disk.ListPage(ctx, root, filesystem.WithRecursive(true), filesystem.WithPageSize(defaultPageSize), filesystem.WithCursor(flat.NextCursor))
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
@@ -68,7 +117,10 @@ func fetchTree(ctx context.Context, disk *filesystem.Disk, root, cursor string, 
 		if err != nil {
 			// A bucket policy may allow only listings with a delimiter.
 			var response interface{ HTTPStatusCode() int }
-			if errors.As(err, &response) && response.HTTPStatusCode() == http.StatusForbidden {
+			if tail && errors.Is(err, ErrStartAfterUnsupported) {
+				return nil, nil
+			}
+			if errors.As(err, &response) && (response.HTTPStatusCode() == http.StatusForbidden || (tail && UnsupportedStartAfter(response.HTTPStatusCode()))) {
 				return nil, nil
 			}
 			return nil, err

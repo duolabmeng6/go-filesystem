@@ -237,12 +237,22 @@ func (a *Adapter) ListPage(ctx context.Context, prefix string, opts filesystem.L
 		Prefix:            aliyunoss.Ptr(listPrefix),
 		MaxKeys:           int32(pageSize),
 		ContinuationToken: stringPtrIfNotEmpty(opts.Cursor),
+		StartAfter:        objectlist.StartAfter(ctx, listPrefix),
 	}
 	if !opts.Recursive {
 		request.Delimiter = aliyunoss.Ptr("/")
 	}
-	result, err := a.client.ListObjectsV2(ctx, request)
+	var options []func(*aliyunoss.Options)
+	if request.StartAfter != nil {
+		// Bound speculative work even when the service retries unsupported requests.
+		options = append(options, func(o *aliyunoss.Options) { o.RetryMaxAttempts = aliyunoss.Ptr(1) })
+	}
+	result, err := a.client.ListObjectsV2(ctx, request, options...)
 	if err != nil {
+		var serviceErr *aliyunoss.ServiceError
+		if request.StartAfter != nil && errors.As(err, &serviceErr) && objectlist.UnsupportedStartAfter(serviceErr.StatusCode) {
+			return filesystem.Page{}, objectlist.ErrStartAfterUnsupported
+		}
 		return filesystem.Page{}, mapError(err)
 	}
 	page := objectlist.NewPage(listPrefix, len(result.Contents)+len(result.CommonPrefixes))

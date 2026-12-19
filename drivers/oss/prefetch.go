@@ -20,7 +20,7 @@ func PrefetchDirectories(ctx context.Context, disk *filesystem.Disk, root string
 }
 
 // PrefetchDirectoryPage 接受任意一个非递归页，cursor 是取得该页时传给 ListPage 的游标。
-// 预读始终从独立的递归第一页开始。根目录已分页时仅返回子目录，不能替代根目录的续页请求。
+// 预读使用独立的递归请求，短末页从剩余目录开始。根目录已分页时仅返回子目录，不能替代根目录的续页请求。
 // 第二个返回值表示是否尝试了递归请求。未尝试时，调用方仍可在后续目录使用预读预算。
 func PrefetchDirectoryPage(ctx context.Context, disk *filesystem.Disk, root, cursor string, page filesystem.Page, offset int) (map[string]filesystem.Page, bool, error) {
 	pages, attempted, err := objectlist.PrefetchDirectories[*Adapter](ctx, disk, root, cursor, page, offset)

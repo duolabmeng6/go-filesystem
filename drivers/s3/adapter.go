@@ -227,6 +227,7 @@ func (a *Adapter) ListPage(ctx context.Context, prefix string, opts filesystem.L
 		Prefix:            &listPrefix,
 		MaxKeys:           int32Ptr(int32(pageSize)),
 		ContinuationToken: stringPtrIfNotEmpty(opts.Cursor),
+		StartAfter:        objectlist.StartAfter(ctx, listPrefix),
 	}
 	if !opts.Recursive {
 		input.Delimiter = stringPtr("/")

@@ -243,7 +243,7 @@ func TestPrefetchResumesWithoutReplacingRoot(t *testing.T) {
 			a := &recursivePages{responses: []filesystem.Page{{Items: keys}}}
 			pages, attempted, err := prefetchDirectories(t.Context(), filesystem.NewDisk(a), "root", "delimiter", current, offset)
 			expected := 0
-			if remaining := len(current.Items) - offset; remaining >= 16 && (next != "" || remaining >= 500) {
+			if remaining := len(current.Items) - offset; remaining >= 16 {
 				expected = 1
 			}
 			if err != nil || attempted != (expected == 1) || a.calls != expected || len(pages) != expected*len(keys) {
@@ -259,4 +259,56 @@ func TestPrefetchResumesWithoutReplacingRoot(t *testing.T) {
 			}
 		}
 	}
+}
+
+func TestTailCompleteness(t *testing.T) {
+	var keys []filesystem.Entry
+	for i := range 16 {
+		keys = append(keys, filesystem.Entry{Path: fmt.Sprintf("root/中文-%02d/", i), Type: filesystem.EntryFile})
+	}
+	current := delimiterPage("root", keys)
+	if len(current.Items) != 16 {
+		t.Fatal("invalid fixture")
+	}
+	for _, tc := range []struct {
+		name     string
+		pages    []filesystem.Page
+		err      error
+		complete bool
+	}{
+		{"markers", []filesystem.Page{{Items: keys}}, nil, true},
+		{"truncated", []filesystem.Page{{Items: keys, NextCursor: "next"}}, nil, false},
+		{"missing", []filesystem.Page{{Items: keys[1:]}}, nil, false},
+		{"remote", nil, searchHTTPError(500), false},
+		{"cancel", nil, context.Canceled, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a := &recursivePages{responses: tc.pages, fault: tc.err}
+			pages, attempted, err := prefetchDirectories(t.Context(), filesystem.NewDisk(a), "root", "cursor", current, 0)
+			if !attempted || !errors.Is(err, tc.err) || a.calls != 1 || (pages != nil) != tc.complete {
+				t.Fatalf("calls=%d indexed=%d attempted=%v err=%v", a.calls, len(pages), attempted, err)
+			}
+		})
+	}
+}
+
+func FuzzTailStartIncludesMarkersAndDescendants(f *testing.F) {
+	f.Add("a.b", "a", "")
+	f.Add("中文", "中文-1", "嵌套/文件")
+	f.Add("z", "a", "file")
+	f.Fuzz(func(t *testing.T, a, b, suffix string) {
+		items := []filesystem.Entry{{Path: a, Type: filesystem.EntryDirectory}, {Path: b, Type: filesystem.EntryDirectory}}
+		start := firstDirectory("", items)
+		if start == "" {
+			return
+		}
+		if start != min(a, b) {
+			t.Fatalf("wrong start %q", start)
+		}
+		for _, name := range []string{a, b} {
+			if start >= name+"/" || start >= name+"/"+suffix {
+				t.Fatalf("excluded %q", name)
+			}
+		}
+	})
 }
