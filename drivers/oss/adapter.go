@@ -450,3 +450,15 @@ func stringPtrIfNotEmpty(value string) *string {
 	}
 	return aliyunoss.Ptr(value)
 }
+
+// MatchesWriteACL 严格匹配写入时的对象权限。省略的权限字段无法证明对象继承桶权限。
+func (a *Adapter) MatchesWriteACL(ctx context.Context, path string) (bool, error) {
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	out, err := a.client.GetObjectAcl(ctx, &aliyunoss.GetObjectAclRequest{Bucket: &a.bucket, Key: &path})
+	if err != nil {
+		return false, mapError(err)
+	}
+	return out != nil && aliyunoss.ToString(out.ACL) == string(objectACL(a.visibility)), nil
+}

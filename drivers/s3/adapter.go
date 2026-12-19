@@ -450,3 +450,25 @@ func awsString(value *string) string {
 	}
 	return *value
 }
+
+// MatchesWriteACL 只接受拥有者独占完全控制权的标准私有 ACL。
+// 不把其他用户的授权、非标准响应或被禁用的 ACL 视为已匹配。
+func (a *Adapter) MatchesWriteACL(ctx context.Context, path string) (bool, error) {
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	if a.disableACL || a.visibility == filesystem.VisibilityPublic {
+		return false, filesystem.ErrUnsupported
+	}
+	out, err := a.client.GetObjectAcl(ctx, &awss3.GetObjectAclInput{Bucket: &a.bucket, Key: &path})
+	if err != nil {
+		return false, mapError(err)
+	}
+	if out == nil || out.Owner == nil || aws.ToString(out.Owner.ID) == "" || len(out.Grants) != 1 {
+		return false, nil
+	}
+	grant := out.Grants[0]
+	g := grant.Grantee
+	return grant.Permission == types.PermissionFullControl && g != nil && g.Type == types.TypeCanonicalUser &&
+		aws.ToString(g.ID) == *out.Owner.ID && g.URI == nil && g.EmailAddress == nil, nil
+}

@@ -364,11 +364,8 @@ func (d *Disk) Exists(ctx context.Context, p string) (bool, error) {
 		return false, newOpError("exists", d.name, p, err)
 	}
 	exists, err := d.adapter.Exists(ctx, normalized)
-	if errors.Is(err, ErrNotFound) {
-		return d.hasPrefixOnlyDirectory(ctx, normalized), nil
-	}
-	if err == nil && !exists && d.hasPrefixOnlyDirectory(ctx, normalized) {
-		return true, nil
+	if errors.Is(err, ErrNotFound) || (err == nil && !exists) {
+		exists, err = d.probePrefix(ctx, normalized, false)
 	}
 	return exists, newOpError("exists", d.name, normalized, err)
 }
@@ -396,7 +393,9 @@ func (d *Disk) Copy(ctx context.Context, src string, dst string) error {
 	if isReadOnlyAdapter(d.adapter) {
 		return newOpError("copy", d.name, destination, ErrReadOnly)
 	}
-	if d.isPrefixOnlyDirectory(ctx, source) {
+	if dir, err := d.probePrefix(ctx, source, true); err != nil {
+		return newOpError("copy", d.name, source, err)
+	} else if dir {
 		return newOpError("copy", d.name, destination, d.copyPrefixDirectory(ctx, source, destination))
 	}
 	if d.adapter.Capabilities().Has(CapabilityCopy) {
@@ -429,7 +428,9 @@ func (d *Disk) Move(ctx context.Context, src string, dst string) error {
 	if isReadOnlyAdapter(d.adapter) {
 		return newOpError("move", d.name, destination, ErrReadOnly)
 	}
-	if d.isPrefixOnlyDirectory(ctx, source) {
+	if dir, err := d.probePrefix(ctx, source, true); err != nil {
+		return newOpError("move", d.name, source, err)
+	} else if dir {
 		return newOpError("move", d.name, destination, d.movePrefixDirectory(ctx, source, destination))
 	}
 	if d.adapter.Capabilities().Has(CapabilityMove) {
@@ -508,8 +509,12 @@ func (d *Disk) Stat(ctx context.Context, p string) (FileInfo, error) {
 		return FileInfo{}, newOpError("stat", d.name, p, err)
 	}
 	info, err := d.adapter.Stat(ctx, normalized)
-	if errors.Is(err, ErrNotFound) && d.hasPrefixOnlyDirectory(ctx, normalized) {
-		return FileInfo{Path: normalized, IsDir: true}, nil
+	if errors.Is(err, ErrNotFound) {
+		if dir, probeErr := d.probePrefix(ctx, normalized, false); probeErr != nil {
+			return FileInfo{}, newOpError("stat", d.name, normalized, probeErr)
+		} else if dir {
+			return FileInfo{Path: normalized, IsDir: true}, nil
+		}
 	}
 	return info, newOpError("stat", d.name, normalized, err)
 }
@@ -522,27 +527,26 @@ func (d *Disk) Size(ctx context.Context, p string) (int64, error) {
 	return info.Size, nil
 }
 
-func (d *Disk) hasPrefixOnlyDirectory(ctx context.Context, p string) bool {
+// Stat 和 Exists 已经检查过对象。复制、移动还需先区分文件和目录标记。
+func (d *Disk) probePrefix(ctx context.Context, p string, checkObject bool) (bool, error) {
 	provider, ok := d.adapter.(DirectorySemanticsProvider)
 	if !ok || provider.DirectorySemantics() != DirectoryPrefixOnly {
-		return false
+		return false, nil
 	}
-	page, err := d.adapter.ListPage(ctx, p, ListOptions{PageSize: 1})
-	return err == nil && len(page.Items) > 0
-}
-
-func (d *Disk) isPrefixOnlyDirectory(ctx context.Context, p string) bool {
-	provider, ok := d.adapter.(DirectorySemanticsProvider)
-	if !ok || provider.DirectorySemantics() != DirectoryPrefixOnly {
-		return false
+	if checkObject {
+		info, err := d.adapter.Stat(ctx, p)
+		if !errors.Is(err, ErrNotFound) {
+			return info.IsDir, err
+		}
 	}
-	if info, err := d.adapter.Stat(ctx, p); err == nil {
-		return info.IsDir
-	} else if !errors.Is(err, ErrNotFound) {
-		return false
+	// 服务端可能返回带续页标记的空页。仅完整遍历结束才能确认前缀为空。
+	it := pageIterator{disk: d, prefix: p, opts: ListOptions{PageSize: 1}}
+	defer it.Close()
+	_, err := it.Next(ctx)
+	if err == io.EOF {
+		return false, nil
 	}
-	page, err := d.adapter.ListPage(ctx, p, ListOptions{PageSize: 1})
-	return err == nil && len(page.Items) > 0
+	return err == nil, err
 }
 
 func (d *Disk) copyPrefixDirectory(ctx context.Context, source string, destination string) error {

@@ -426,3 +426,51 @@ func (a *prefixOnlyMemoryAdapter) Copy(ctx context.Context, src string, dst stri
 	a.modified[dst] = a.modified[src]
 	return nil
 }
+
+type prefixProbe struct {
+	*prefixOnlyMemoryAdapter
+	outcome error
+	empty   int
+	calls   int
+}
+
+func (a *prefixProbe) ListPage(ctx context.Context, prefix string, opts ListOptions) (Page, error) {
+	a.calls++
+	if a.calls <= a.empty {
+		return Page{NextCursor: strings.Repeat("x", a.calls)}, nil
+	}
+	if a.outcome != nil {
+		return Page{}, a.outcome
+	}
+	return Page{Items: []Entry{{Path: prefix + "/child", Type: EntryFile}}}, nil
+}
+
+func TestPrefixProbeDoesNotReportMissingOnIncompleteListing(t *testing.T) {
+	for empty := 0; empty < 5; empty++ {
+		for _, fault := range []error{nil, context.Canceled, io.EOF, ErrUnsupported} {
+			want := fault
+			if fault == io.EOF {
+				want = io.ErrUnexpectedEOF
+			}
+			a := &prefixProbe{prefixOnlyMemoryAdapter: newPrefixOnlyMemoryAdapter(), empty: empty, outcome: fault}
+			d := NewDisk(a)
+			info, err := d.Stat(t.Context(), "parent")
+			if !errors.Is(err, want) || info.IsDir != (want == nil) || a.calls != empty+1 {
+				t.Errorf("empty=%d fault=%v stat=%v err=%v calls=%d", empty, fault, info, err, a.calls)
+			}
+			a.calls = 0
+			exists, err := d.Exists(t.Context(), "parent")
+			if !errors.Is(err, want) || exists != (want == nil) || a.calls != empty+1 {
+				t.Errorf("empty=%d fault=%v exists=%t err=%v calls=%d", empty, fault, exists, err, a.calls)
+			}
+			if fault != nil {
+				for _, op := range []func(context.Context, string, string) error{d.Copy, d.Move} {
+					a.calls = 0
+					if err := op(t.Context(), "parent", "dst"); !errors.Is(err, want) || a.calls != empty+1 {
+						t.Errorf("empty=%d fault=%v transfer err=%v calls=%d", empty, fault, err, a.calls)
+					}
+				}
+			}
+		}
+	}
+}

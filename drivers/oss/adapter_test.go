@@ -689,3 +689,20 @@ func TestFactorySharesHTTPClient(t *testing.T) {
 		}
 	}
 }
+
+func TestScopedWriteACLProduct(t *testing.T) {
+	c := newMockClient()
+	for vis, expected := range map[filesystem.Visibility]string{filesystem.VisibilityDefault: "default", filesystem.VisibilityPrivate: "private", filesystem.VisibilityPublic: "public-read"} {
+		d, err := NewDisk(Config{Bucket: "bucket", Region: "cn-hangzhou", PathPrefix: "scope", Client: c, Visibility: vis})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, acl := range []string{"", "default", "private", "public-read", "public-read-write", "other"} {
+			c.objects["scope/file"] = mockObject{acl: acl}
+			got, err := d.MatchesWriteACL(t.Context(), "file")
+			if err != nil || got != (acl == expected) {
+				t.Fatalf("%s/%s: %t %v", vis, acl, got, err)
+			}
+		}
+	}
+}

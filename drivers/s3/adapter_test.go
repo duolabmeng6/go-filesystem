@@ -781,3 +781,62 @@ func TestACLInheritanceProduct(t *testing.T) {
 		}
 	}
 }
+
+type grantClient struct {
+	*mockClient
+	out   awss3.GetObjectAclOutput
+	calls int
+}
+
+func (c *grantClient) GetObjectAcl(_ context.Context, in *awss3.GetObjectAclInput, _ ...func(*awss3.Options)) (*awss3.GetObjectAclOutput, error) {
+	c.calls++
+	if aws.ToString(in.Key) != "scope/file" {
+		return nil, apiError("NoSuchKey")
+	}
+	return &c.out, nil
+}
+
+func TestScopedWriteACLProduct(t *testing.T) {
+	c := &grantClient{mockClient: newMockClient()}
+	d, err := NewDisk(t.Context(), Config{Client: c, Bucket: "bucket", Region: "us-east-1", PathPrefix: "scope"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for mask := range 128 {
+		g := &types.Grantee{Type: types.TypeCanonicalUser, ID: aws.String("owner")}
+		grant := types.Grant{Grantee: g, Permission: types.PermissionFullControl}
+		if mask&1 != 0 {
+			g.Type = types.TypeGroup
+		}
+		if mask&2 != 0 {
+			g.ID = aws.String("other")
+		}
+		if mask&4 != 0 {
+			g.ID = nil
+		}
+		if mask&8 != 0 {
+			grant.Permission = types.PermissionRead
+		}
+		if mask&16 != 0 {
+			g.URI = aws.String("AllUsers")
+		}
+		c.out = awss3.GetObjectAclOutput{Owner: &types.Owner{ID: aws.String("owner")}, Grants: []types.Grant{grant}}
+		if mask&32 != 0 {
+			c.out.Owner = nil
+		}
+		if mask&64 != 0 {
+			c.out.Grants = append(c.out.Grants, grant)
+		}
+		match, err := d.MatchesWriteACL(t.Context(), "file")
+		if err != nil || match != (mask == 0) {
+			t.Fatalf("mask=%d match=%t err=%v", mask, match, err)
+		}
+	}
+	disabled, err := NewDisk(t.Context(), Config{Client: c, Bucket: "bucket", Region: "us-east-1", DisableACL: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if match, err := disabled.MatchesWriteACL(t.Context(), "file"); match || !errors.Is(err, filesystem.ErrUnsupported) || c.calls != 128 {
+		t.Fatalf("disabled: %t %v calls=%d", match, err, c.calls)
+	}
+}
