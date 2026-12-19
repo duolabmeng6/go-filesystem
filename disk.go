@@ -205,6 +205,62 @@ func (d *Disk) Get(ctx context.Context, p string) ([]byte, error) {
 	return data, nil
 }
 
+// 只穿过本包内可确定读取语义的包装层，不能跳过外部缓存或鉴权。
+func (d *Disk) readTarget(key string) (Adapter, string) {
+	adapter := d.adapter
+	for {
+		switch a := adapter.(type) {
+		case *scopedAdapter:
+			key, adapter = a.apply(key), a.adapter
+		case *readOnlyAdapter:
+			adapter = a.adapter
+		default:
+			return adapter, key
+		}
+	}
+}
+
+// InfoOpener 在同一次完整读取中取得文件流、类型和元数据。
+type InfoOpener interface {
+	OpenWithInfo(context.Context, string) (RangeResponse, FileInfo, error)
+}
+
+// SupportsOpenWithInfo 表示可以从文件流的响应取得元数据，无需单独 Stat。
+func (d *Disk) SupportsOpenWithInfo() bool {
+	adapter, _ := d.readTarget("")
+	_, ok := adapter.(InfoOpener)
+	return ok
+}
+
+// OpenWithInfo 仅打开文件。目录标记和仅存在子项的前缀需通过 Stat 判断。
+// 返回的文件名相对于当前磁盘，调用方负责关闭 Body。
+func (d *Disk) OpenWithInfo(ctx context.Context, p string) (RangeResponse, FileInfo, error) {
+	if err := ctx.Err(); err != nil {
+		return RangeResponse{}, FileInfo{}, err
+	}
+	name, err := normalizeNonEmptyPath(p)
+	if err != nil {
+		return RangeResponse{}, FileInfo{}, newOpError("open", d.name, p, err)
+	}
+	adapter, key := d.readTarget(name)
+	provider, ok := adapter.(InfoOpener)
+	if !ok {
+		return RangeResponse{}, FileInfo{}, newOpError("open", d.name, name, ErrUnsupported)
+	}
+	result, info, err := provider.OpenWithInfo(ctx, key)
+	if err == nil && (result.Body == nil || result.Partial || info.IsDir || info.Path != key) {
+		err = errors.New("inconsistent full file response")
+	}
+	if err != nil {
+		if result.Body != nil {
+			err = errors.Join(err, result.Body.Close())
+		}
+		return RangeResponse{}, FileInfo{}, newOpError("open", d.name, name, err)
+	}
+	info.Path = name
+	return result, info, nil
+}
+
 func (d *Disk) Open(ctx context.Context, p string) (io.ReadCloser, error) {
 	rc, _, err := d.open(ctx, p, false)
 	return rc, err

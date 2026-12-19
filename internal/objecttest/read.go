@@ -8,8 +8,10 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/duolabmeng6/go-filesystem"
 )
@@ -72,6 +74,52 @@ func DownloadResponses(t *testing.T, wantType string, create func(*testing.T, st
 			t.Fatalf("type=%q want %q", mime, wantType)
 		}
 	})
+	if wantType != "" {
+		t.Run("same response metadata", func(t *testing.T) {
+			var calls atomic.Int32
+			stamp := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				calls.Add(1)
+				if r.Method != "GET" || !strings.HasSuffix(r.URL.Path, "/base/docs/file") || r.Header.Get("Range") != "" {
+					t.Errorf("unexpected %s %q", r.Method, r.URL.Path)
+				}
+				w.Header().Set("Content-Type", wantType)
+				w.Header().Set("Last-Modified", stamp.Format(http.TimeFormat))
+				io.WriteString(w, "# document")
+			}))
+			defer server.Close()
+			tr := &transport{}
+			adapter, err := filesystem.Scoped(create(t, server.URL, &http.Client{Transport: tr}), "base")
+			if err != nil {
+				t.Fatal(err)
+			}
+			adapter, err = filesystem.Scoped(filesystem.ReadOnly(adapter), "docs")
+			if err != nil {
+				t.Fatal(err)
+			}
+			disk := filesystem.NewDisk(adapter)
+			if !disk.SupportsOpenWithInfo() {
+				t.Fatal("missing metadata support")
+			}
+			ctx, cancel := context.WithCancel(t.Context())
+			cancel()
+			if _, _, err := disk.OpenWithInfo(ctx, "file"); !errors.Is(err, context.Canceled) {
+				t.Fatal(err)
+			}
+			if _, _, err := disk.OpenWithInfo(t.Context(), "../file"); !errors.Is(err, filesystem.ErrInvalidPath) {
+				t.Fatal(err)
+			}
+			stream, info, err := disk.OpenWithInfo(t.Context(), "file")
+			if err != nil {
+				t.Fatal(err)
+			}
+			data, err := io.ReadAll(stream.Body)
+			closeErr := stream.Body.Close()
+			if err != nil || closeErr != nil || string(data) != "# document" || stream.Partial || stream.ContentType != wantType || info.IsDir || info.Path != "file" || info.Size != int64(len(data)) || !info.LastModified.Equal(stamp) || calls.Load() != 1 || tr.closed.Load() != 1 {
+				t.Fatalf("metadata=%+v stream=%+v bytes=%q err=%v close=%v calls=%d closes=%d", info, stream, data, err, closeErr, calls.Load(), tr.closed.Load())
+			}
+		})
+	}
 	for status := 200; status < 300; status++ {
 		for _, partial := range []bool{false, true} {
 			for _, payload := range []string{"", "contents"} {

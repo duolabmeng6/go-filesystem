@@ -3,6 +3,7 @@ package filesystem
 import (
 	"context"
 	"errors"
+	"io"
 	"strings"
 	"testing"
 )
@@ -86,6 +87,51 @@ func TestRangeScopeAndWrapperBoundaries(t *testing.T) {
 		}
 		if _, err := disk.OpenRange(t.Context(), "file", r); !errors.Is(err, ErrUnsupported) || base.key != "" {
 			t.Fatalf("unsupported %q %v", base.key, err)
+		}
+	}
+}
+
+type infoResponse struct {
+	Adapter
+	info    FileInfo
+	partial bool
+	failure error
+	closed  int
+}
+
+func (a *infoResponse) Close() error               { a.closed++; return nil }
+func (a *infoResponse) Read(p []byte) (int, error) { return 0, io.EOF }
+func (a *infoResponse) OpenWithInfo(context.Context, string) (RangeResponse, FileInfo, error) {
+	return RangeResponse{Body: a, Partial: a.partial}, a.info, a.failure
+}
+
+func TestOpenWithInfoRejectsInconsistentStreams(t *testing.T) {
+	for flags := range 16 {
+		a := &infoResponse{info: FileInfo{Path: "p", IsDir: flags&1 != 0}, partial: flags&2 != 0}
+		if flags&4 != 0 {
+			a.info.Path = "elsewhere"
+		}
+		if flags&8 != 0 {
+			a.failure = context.Canceled
+		}
+		stream, _, err := NewDisk(a).OpenWithInfo(t.Context(), "p")
+		if flags == 0 {
+			if err != nil || stream.Body != a || a.closed != 0 {
+				t.Fatalf("valid body lost: %v", err)
+			}
+			stream.Body.Close()
+		} else if err == nil || stream.Body != nil || a.failure != nil && !errors.Is(err, a.failure) {
+			t.Fatalf("flags %d: %+v %v", flags, stream, err)
+		}
+		if a.closed != 1 {
+			t.Fatalf("flags %d: closes=%d", flags, a.closed)
+		}
+		wrapped := NewDisk(ReadOnly(opaqueRangeWrapper{a}))
+		if wrapped.SupportsOpenWithInfo() {
+			t.Fatal("opaque wrapper bypassed")
+		}
+		if _, _, err := wrapped.OpenWithInfo(t.Context(), "p"); !errors.Is(err, ErrUnsupported) {
+			t.Fatal(err)
 		}
 	}
 }

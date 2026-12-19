@@ -66,24 +66,30 @@ func (a *Adapter) Open(ctx context.Context, path string) (io.ReadCloser, error) 
 
 // OpenWithContentType 返回同一次 GetObject 的原始流和对象类型。
 func (a *Adapter) OpenWithContentType(ctx context.Context, path string) (io.ReadCloser, string, error) {
-	result, err := a.getObject(ctx, path, nil)
+	result, _, err := a.OpenWithInfo(ctx, path)
 	return result.Body, result.ContentType, err
+}
+
+// OpenWithInfo 从同一次 GetObject 取得完整流和文件元数据。
+func (a *Adapter) OpenWithInfo(ctx context.Context, path string) (filesystem.RangeResponse, filesystem.FileInfo, error) {
+	return a.getObject(ctx, path, nil)
 }
 
 // OpenRange 读取单个字节范围，校验服务端实际返回的区间。
 func (a *Adapter) OpenRange(ctx context.Context, path string, r filesystem.ByteRange) (filesystem.RangeResponse, error) {
-	return a.getObject(ctx, path, &r)
+	stream, _, err := a.getObject(ctx, path, &r)
+	return stream, err
 }
 
-func (a *Adapter) getObject(ctx context.Context, path string, requested *filesystem.ByteRange) (filesystem.RangeResponse, error) {
+func (a *Adapter) getObject(ctx context.Context, path string, requested *filesystem.ByteRange) (filesystem.RangeResponse, filesystem.FileInfo, error) {
 	if err := ctx.Err(); err != nil {
-		return filesystem.RangeResponse{}, err
+		return filesystem.RangeResponse{}, filesystem.FileInfo{}, err
 	}
 	var header *string
 	if requested != nil {
 		value, err := requested.Header()
 		if err != nil {
-			return filesystem.RangeResponse{}, err
+			return filesystem.RangeResponse{}, filesystem.FileInfo{}, err
 		}
 		header = &value
 	}
@@ -95,12 +101,16 @@ func (a *Adapter) getObject(ctx context.Context, path string, requested *filesys
 		if result != nil && result.Body != nil {
 			_ = result.Body.Close()
 		}
-		return filesystem.RangeResponse{}, mapError(err)
+		return filesystem.RangeResponse{}, filesystem.FileInfo{}, mapError(err)
 	}
 	if result == nil {
-		return filesystem.RangeResponse{}, fmt.Errorf("oss: empty GetObject response")
+		return filesystem.RangeResponse{}, filesystem.FileInfo{}, fmt.Errorf("oss: empty GetObject response")
 	}
-	return objectread.Response("oss", result.Body, result.StatusCode, result.ContentRange, objectread.Type(result.ContentType), result.ContentLength, requested)
+	stream, err := objectread.Response("oss", result.Body, result.StatusCode, result.ContentRange, objectread.Type(result.ContentType), result.ContentLength, requested)
+	if err != nil || requested != nil {
+		return stream, filesystem.FileInfo{}, err
+	}
+	return stream, objectread.Info(path, result.ContentLength, result.LastModified, false), nil
 }
 
 func (a *Adapter) Delete(ctx context.Context, path string) error {
@@ -207,16 +217,7 @@ func (a *Adapter) Stat(ctx context.Context, path string) (filesystem.FileInfo, e
 	if err != nil {
 		return filesystem.FileInfo{}, err
 	}
-	modified := time.Time{}
-	if result.LastModified != nil {
-		modified = *result.LastModified
-	}
-	return filesystem.FileInfo{
-		Path:         path,
-		Size:         result.ContentLength,
-		LastModified: modified,
-		IsDir:        isDir,
-	}, nil
+	return objectread.Info(path, result.ContentLength, result.LastModified, isDir), nil
 }
 
 func (a *Adapter) ListPage(ctx context.Context, prefix string, opts filesystem.ListOptions) (filesystem.Page, error) {

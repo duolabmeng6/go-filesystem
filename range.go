@@ -39,8 +39,9 @@ func (d *Disk) OpenRange(ctx context.Context, p string, r ByteRange) (RangeRespo
 	if err != nil {
 		return RangeResponse{}, newOpError("open_range", d.name, p, err)
 	}
-	provider, key := d.rangeProvider(name)
-	if provider == nil {
+	adapter, key := d.readTarget(name)
+	provider, ok := adapter.(RangeOpener)
+	if !ok {
 		return RangeResponse{}, newOpError("open_range", d.name, name, ErrUnsupported)
 	}
 	result, err := provider.OpenRange(ctx, key, r)
@@ -49,22 +50,7 @@ func (d *Disk) OpenRange(ctx context.Context, p string, r ByteRange) (RangeRespo
 
 // SupportsRange 指示当前磁盘能否向存储服务发出单段读取请求。
 func (d *Disk) SupportsRange() bool {
-	provider, _ := d.rangeProvider("")
-	return provider != nil
-}
-
-// 只穿过本包内可确定读取语义的包装层，不能跳过外部缓存或鉴权。
-func (d *Disk) rangeProvider(key string) (RangeOpener, string) {
-	adapter := d.adapter
-	for {
-		switch a := adapter.(type) {
-		case *scopedAdapter:
-			key, adapter = a.apply(key), a.adapter
-		case *readOnlyAdapter:
-			adapter = a.adapter
-		default:
-			provider, _ := adapter.(RangeOpener)
-			return provider, key
-		}
-	}
+	adapter, _ := d.readTarget("")
+	_, ok := adapter.(RangeOpener)
+	return ok
 }

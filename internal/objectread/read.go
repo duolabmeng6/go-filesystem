@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"time"
 
 	"github.com/duolabmeng6/go-filesystem"
 )
@@ -33,4 +34,12 @@ func Type(value *string) string {
 		return "application/octet-stream"
 	}
 	return *value
+}
+
+func Info(path string, size int64, modified *time.Time, dir bool) filesystem.FileInfo {
+	info := filesystem.FileInfo{Path: path, Size: size, IsDir: dir}
+	if modified != nil {
+		info.LastModified = *modified
+	}
+	return info
 }
