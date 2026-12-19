@@ -33,6 +33,12 @@ type bufferedUpload interface {
 	TakeUploadBytes() ([]byte, error)
 }
 
+// The caller retains the immutable backing file until the upload finishes.
+// Returning nil without error leaves the input untouched for normal spooling.
+type stagedSection interface {
+	TakeUploadSection() (*io.SectionReader, error)
+}
+
 // Spool buffers at most memoryLimit+1 bytes of payload before switching to disk.
 // The caller owns the returned cleanup function, but never the source reader.
 func Spool(ctx context.Context, source io.Reader, pattern string) (io.ReadSeeker, int64, func(), error) {
@@ -49,6 +55,24 @@ func Spool(ctx context.Context, source io.Reader, pattern string) (io.ReadSeeker
 		}
 		if data != nil {
 			return bytes.NewReader(data), int64(len(data)), func() {}, nil
+		}
+	}
+	if staged, ok := source.(stagedSection); ok {
+		if err := ctx.Err(); err != nil {
+			return nil, 0, nil, err
+		}
+		section, err := staged.TakeUploadSection()
+		if err != nil {
+			return nil, 0, nil, err
+		}
+		if err := ctx.Err(); err != nil {
+			return nil, 0, nil, err
+		}
+		if section != nil {
+			if _, err := section.Seek(0, io.SeekStart); err != nil {
+				return nil, 0, nil, err
+			}
+			return section, section.Size(), func() {}, nil
 		}
 	}
 	r := stream{ctx, source}

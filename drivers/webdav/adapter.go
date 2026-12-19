@@ -80,7 +80,13 @@ func (a *Adapter) request(ctx context.Context, method, p string, body io.Reader,
 	if e != nil {
 		return nil, e
 	}
-	if f, ok := body.(*os.File); ok {
+	switch f := body.(type) {
+	case *io.SectionReader:
+		req.ContentLength = f.Size()
+		if f.Size() == 0 {
+			req.Body = http.NoBody
+		}
+	case *os.File:
 		if stat, err := f.Stat(); err == nil {
 			req.ContentLength = stat.Size()
 		}

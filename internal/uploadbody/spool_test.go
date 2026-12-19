@@ -121,3 +121,67 @@ func TestStagedReplay(t *testing.T) {
 		}
 	}
 }
+
+type borrowedSection struct {
+	io.Reader
+	take func() (*io.SectionReader, error)
+}
+
+func (b borrowedSection) TakeUploadSection() (*io.SectionReader, error) { return b.take() }
+
+func TestBorrowedSection(t *testing.T) {
+	for _, size := range []int{0, 1, memoryLimit + 1, 1 << 20} {
+		payload := bytes.Repeat([]byte("x"), size)
+		backing := bytes.NewReader(append(append([]byte("prefix"), payload...), "suffix"...))
+		section := io.NewSectionReader(backing, 6, int64(size))
+		_, _ = section.Seek(0, io.SeekEnd)
+		r := borrowedSection{nil, func() (*io.SectionReader, error) { return section, nil }}
+		body, n, cleanup, err := Spool(t.Context(), r, "test-*")
+		if err != nil || n != int64(size) || body != section {
+			t.Fatalf("size=%d length=%d err=%v", size, n, err)
+		}
+		for range 2 {
+			got, err := io.ReadAll(body)
+			if err != nil || !bytes.Equal(got, payload) {
+				t.Fatalf("size=%d read=%d err=%v", size, len(got), err)
+			}
+			if _, err := body.Seek(0, io.SeekStart); err != nil {
+				t.Fatal(err)
+			}
+		}
+		cleanup()
+	}
+	for _, mode := range []string{"before", "during", "error", "fallback"} {
+		ctx, cancel := context.WithCancel(t.Context())
+		if mode == "before" {
+			cancel()
+		}
+		r := borrowedSection{bytes.NewReader([]byte("ok")), func() (*io.SectionReader, error) {
+			switch mode {
+			case "before":
+				t.Fatal("called after cancellation")
+			case "during":
+				cancel()
+			case "error":
+				return nil, io.ErrUnexpectedEOF
+			}
+			return nil, nil
+		}}
+		body, n, cleanup, err := Spool(ctx, r, "test-*")
+		cancel()
+		if mode == "fallback" {
+			if err != nil || n != 2 {
+				t.Fatal(n, err)
+			}
+			cleanup()
+			continue
+		}
+		want := context.Canceled
+		if mode == "error" {
+			want = io.ErrUnexpectedEOF
+		}
+		if !errors.Is(err, want) || body != nil || cleanup != nil {
+			t.Fatal(mode, err)
+		}
+	}
+}
