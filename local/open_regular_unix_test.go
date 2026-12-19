@@ -164,11 +164,68 @@ func TestOpenRegularFileRejectsSubstitutedSymlink(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	reader, err := adapter.openRegularFile(context.Background(), "file", target)
+	reader, err := adapter.Open(context.Background(), "file")
 	if reader != nil {
 		_ = reader.Close()
 	}
 	if !errors.Is(err, filesystem.ErrInvalidPath) {
 		t.Fatalf("expected invalid path, got %v", err)
+	}
+}
+
+func TestOpenNestedSegments(t *testing.T) {
+	root := t.TempDir()
+	a, err := New(Config{Root: root})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, dir := range []string{"a", "a/b", "a/b/c"} {
+		if err := os.Mkdir(filepath.Join(root, dir), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(root, filepath.Join(root, dir, "link")); err != nil {
+			t.Fatal(err)
+		}
+		for path, want := range map[string]error{
+			dir:                   filesystem.ErrUnsupported,
+			dir + "/link":         filesystem.ErrInvalidPath,
+			dir + "/link/a":       filesystem.ErrInvalidPath,
+			dir + "/missing/file": filesystem.ErrNotFound,
+			dir + "/../file":      filesystem.ErrInvalidPath,
+			"":                    filesystem.ErrUnsupported,
+		} {
+			f, err := a.Open(t.Context(), path)
+			if f != nil {
+				f.Close()
+				t.Fatalf("unexpected handle for %q", path)
+			}
+			if !errors.Is(err, want) {
+				t.Fatalf("open %q: got %v, want %v", path, err, want)
+			}
+		}
+	}
+}
+
+func BenchmarkOpenNestedRegular(b *testing.B) {
+	root := b.TempDir()
+	a, err := New(Config{Root: root})
+	if err != nil {
+		b.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(root, "mirror", "dir"), 0700); err != nil {
+		b.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "mirror", "dir", "note"), []byte("note"), 0600); err != nil {
+		b.Fatal(err)
+	}
+	b.ReportAllocs()
+	for b.Loop() {
+		f, err := a.Open(b.Context(), "mirror/dir/note")
+		if err != nil {
+			b.Fatal(err)
+		}
+		if err := f.Close(); err != nil {
+			b.Fatal(err)
+		}
 	}
 }

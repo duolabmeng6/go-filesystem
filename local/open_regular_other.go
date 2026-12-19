@@ -13,12 +13,26 @@ import (
 
 // Platforms without the no-follow openat implementation retain the existing
 // path-based open, followed by a handle type and cancellation check.
-func (a *Adapter) openRegularFile(ctx context.Context, _, target string) (io.ReadCloser, error) {
+func (a *Adapter) Open(ctx context.Context, path string) (io.ReadCloser, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	target, err := a.existingPath(path)
+	if err != nil {
+		return nil, err
+	}
+	info, err := os.Lstat(target)
+	if err != nil {
+		return nil, mapLocalError(err)
+	}
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("%w: cannot open non-regular file", filesystem.ErrUnsupported)
+	}
 	file, err := os.Open(target)
 	if err != nil {
 		return nil, mapLocalError(err)
 	}
-	info, err := file.Stat()
+	info, err = file.Stat()
 	if err != nil {
 		_ = file.Close()
 		return nil, mapLocalError(err)

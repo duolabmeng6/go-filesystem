@@ -15,9 +15,22 @@ import (
 
 // Open relative to no-follow directory handles, and use O_NONBLOCK so a FIFO
 // substituted after the type check cannot block the calling goroutine.
-func (a *Adapter) openRegularFile(ctx context.Context, path, _ string) (io.ReadCloser, error) {
+func (a *Adapter) Open(ctx context.Context, path string) (io.ReadCloser, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if path == "" {
+		return nil, fmt.Errorf("%w: cannot open non-regular file", filesystem.ErrUnsupported)
+	}
 	parent, name, err := a.noReplaceParent(ctx, path, false)
 	if err != nil {
+		// O_DIRECTORY may report ENOTDIR for a symlink. Preserve the
+		// public path error without walking every successful path twice.
+		if errors.Is(err, unix.ENOTDIR) || errors.Is(err, unix.ELOOP) {
+			if _, pathErr := a.existingPath(path); pathErr != nil {
+				return nil, pathErr
+			}
+		}
 		return nil, err
 	}
 	defer unix.Close(parent)
