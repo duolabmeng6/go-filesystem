@@ -156,7 +156,11 @@ func (a *Adapter) getObject(ctx context.Context, path string, requested *filesys
 	if err != nil || requested != nil {
 		return stream, filesystem.FileInfo{}, err
 	}
-	return stream, objectread.Info(path, aws.ToInt64(output.ContentLength), output.LastModified, false), nil
+	size := int64(-1)
+	if output.ContentLength != nil {
+		size = *output.ContentLength
+	}
+	return stream, objectread.Info(path, size, output.LastModified, false), nil
 }
 
 func (a *Adapter) Delete(ctx context.Context, path string) error {

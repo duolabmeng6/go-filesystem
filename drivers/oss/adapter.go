@@ -113,7 +113,11 @@ func (a *Adapter) getObject(ctx context.Context, path string, requested *filesys
 	if err != nil || requested != nil {
 		return stream, filesystem.FileInfo{}, err
 	}
-	return stream, objectread.Info(path, result.ContentLength, result.LastModified, false), nil
+	size := result.ContentLength
+	if size == 0 && result.Headers.Get("Content-Length") == "" {
+		size = -1
+	}
+	return stream, objectread.Info(path, size, result.LastModified, false), nil
 }
 
 func (a *Adapter) Delete(ctx context.Context, path string) error {

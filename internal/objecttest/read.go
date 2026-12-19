@@ -80,6 +80,11 @@ func DownloadResponses(t *testing.T, wantType string, create func(*testing.T, st
 			stamp := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				calls.Add(1)
+				if strings.HasSuffix(r.URL.Path, "/chunked") {
+					w.(http.Flusher).Flush()
+					io.WriteString(w, "body")
+					return
+				}
 				if r.Method != "GET" || !strings.HasSuffix(r.URL.Path, "/base/docs/file") || r.Header.Get("Range") != "" {
 					t.Errorf("unexpected %s %q", r.Method, r.URL.Path)
 				}
@@ -117,6 +122,15 @@ func DownloadResponses(t *testing.T, wantType string, create func(*testing.T, st
 			closeErr := stream.Body.Close()
 			if err != nil || closeErr != nil || string(data) != "# document" || stream.Partial || stream.ContentType != wantType || info.IsDir || info.Path != "file" || info.Size != int64(len(data)) || !info.LastModified.Equal(stamp) || calls.Load() != 1 || tr.closed.Load() != 1 {
 				t.Fatalf("metadata=%+v stream=%+v bytes=%q err=%v close=%v calls=%d closes=%d", info, stream, data, err, closeErr, calls.Load(), tr.closed.Load())
+			}
+			stream, info, err = disk.OpenWithInfo(t.Context(), "chunked")
+			if err != nil {
+				t.Fatal(err)
+			}
+			data, err = io.ReadAll(stream.Body)
+			closeErr = stream.Body.Close()
+			if err != nil || closeErr != nil || string(data) != "body" || info.Size != -1 {
+				t.Fatalf("chunked size=%d bytes=%q err=%v close=%v", info.Size, data, err, closeErr)
 			}
 		})
 	}
