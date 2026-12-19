@@ -25,22 +25,8 @@ func (a *Adapter) ScanTree(ctx context.Context, prefix string) (filesystem.Entry
 
 const scanBatchSize = 256
 
-func (a *Adapter) scanPath(parent string) (string, os.FileInfo, error) {
-	root, err := os.Lstat(a.root)
-	if err != nil {
-		return "", nil, mapLocalError(err)
-	}
-	if !root.IsDir() {
-		return "", nil, filesystem.ErrInvalidPath
-	}
-	if parent == "" {
-		return a.root, root, nil
-	}
-	return a.existingDirectory(parent)
-}
-
 func (a *Adapter) scanDirectory(ctx context.Context, parent string) ([]os.FileInfo, listing.BatchReader, error) {
-	dir, original, err := a.scanPath(parent)
+	dir, original, err := a.existingDirectory(parent)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -85,7 +71,7 @@ func (a *Adapter) scanBatch(ctx context.Context, dir string, original os.FileInf
 	rest := entries[n:]
 	return items, func(ctx context.Context, parent string) ([]os.FileInfo, listing.BatchReader, error) {
 		// 消费者可能暂停或遍历了子树，续读时重新检查根和各级目录。
-		dir, current, err := a.scanPath(parent)
+		dir, current, err := a.existingDirectory(parent)
 		if err != nil {
 			return nil, nil, err
 		}

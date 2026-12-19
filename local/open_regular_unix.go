@@ -27,7 +27,7 @@ func (a *Adapter) Open(ctx context.Context, path string) (io.ReadCloser, error) 
 		// O_DIRECTORY may report ENOTDIR for a symlink. Preserve the
 		// public path error without walking every successful path twice.
 		if errors.Is(err, unix.ENOTDIR) || errors.Is(err, unix.ELOOP) {
-			if _, pathErr := a.existingPath(path); pathErr != nil {
+			if _, _, pathErr := a.existingPath(path); pathErr != nil {
 				return nil, pathErr
 			}
 		}

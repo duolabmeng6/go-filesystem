@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/duolabmeng6/go-filesystem"
@@ -257,6 +258,102 @@ func TestScanTreeBatchResume(t *testing.T) {
 			}
 			if _, err := it.Next(ctx); err != io.EOF {
 				t.Fatal(err)
+			}
+		})
+	}
+}
+
+func BenchmarkLocalMetadata(b *testing.B) {
+	for _, depth := range []int{0, 8, 32} {
+		root := b.TempDir()
+		a, err := New(Config{Root: root})
+		if err != nil {
+			b.Fatal(err)
+		}
+		dir := strings.Repeat("层/", depth)
+		if err := os.MkdirAll(filepath.Join(root, dir), 0700); err != nil {
+			b.Fatal(err)
+		}
+		name := dir + "item.txt"
+		if err := os.WriteFile(filepath.Join(root, name), []byte("data"), 0600); err != nil {
+			b.Fatal(err)
+		}
+		b.Run(fmt.Sprintf("stat%d", depth), func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				info, err := a.Stat(b.Context(), name)
+				if err != nil || info.Size != 4 {
+					b.Fatal(info, err)
+				}
+			}
+		})
+		b.Run(fmt.Sprintf("scan%d", depth), func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				it, err := a.ScanTree(b.Context(), "")
+				if err != nil {
+					b.Fatal(err)
+				}
+				var last filesystem.Entry
+				for range depth + 1 {
+					last, err = it.Next(b.Context())
+					if err != nil {
+						b.Fatal(err)
+					}
+				}
+				if _, err := it.Next(b.Context()); err != io.EOF || last.Path != name || last.Size != 4 {
+					b.Fatal(last, err)
+				}
+				if err := it.Close(); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
+func TestLocalReplacedAncestor(t *testing.T) {
+	for _, dir := range []string{"", "tree", "tree/组-000"} {
+		t.Run("replace/"+dir, func(t *testing.T) {
+			disk, root := scanFixture(t, 1, 1)
+			ctx := t.Context()
+			a := disk.Adapter().(*Adapter)
+			const file = "tree/组-000/item-00000"
+			target := filepath.Join(root, dir)
+			saved := target + ".saved"
+			if err := os.Rename(target, saved); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(saved, target); err != nil {
+				t.Skip(err)
+			}
+			check := func(op string, err error) {
+				if !errors.Is(err, filesystem.ErrInvalidPath) {
+					t.Errorf("%s accepted replaced ancestor: %v", op, err)
+				}
+			}
+			_, err := a.Stat(ctx, file)
+			check("stat", err)
+			_, err = a.Exists(ctx, file)
+			check("exists", err)
+			_, err = a.GetVisibility(ctx, file)
+			check("visibility", err)
+			for _, recursive := range []bool{false, true} {
+				_, err = a.ListPage(ctx, dir, filesystem.ListOptions{Recursive: recursive})
+				check("list", err)
+			}
+			check("write", a.Write(ctx, file, strings.NewReader("new"), filesystem.DefaultWriteOptions()))
+			check("chmod", a.SetVisibility(ctx, file, filesystem.VisibilityPublic))
+			check("mkdir", a.MakeDirectory(ctx, "tree/组-000/new", filesystem.DirectoryOptions{}))
+			check("delete", a.Delete(ctx, file))
+			if err := os.Remove(target); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Rename(saved, target); err != nil {
+				t.Fatal(err)
+			}
+			if info, err := a.Stat(ctx, file); err != nil || info.Size != 4 {
+				t.Fatal(info, err)
 			}
 		})
 	}

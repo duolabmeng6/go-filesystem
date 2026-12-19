@@ -115,7 +115,7 @@ func (a *Adapter) Write(ctx context.Context, path string, r io.Reader, opts file
 	if err := os.MkdirAll(parent, a.dirMode(visibility)); err != nil {
 		return mapLocalError(err)
 	}
-	if err := a.checkExistingNoSymlink(parent); err != nil {
+	if _, err := a.walkSegments(parent, false); err != nil {
 		return err
 	}
 	if err := a.ensureTargetWritable(target, opts.Overwrite); err != nil {
@@ -131,13 +131,9 @@ func (a *Adapter) Delete(ctx context.Context, path string) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	target, err := a.existingPath(path)
+	target, info, err := a.existingPath(path)
 	if err != nil {
 		return err
-	}
-	info, err := os.Lstat(target)
-	if err != nil {
-		return mapLocalError(err)
 	}
 	if info.IsDir() {
 		return fmt.Errorf("%w: delete file does not remove directories", filesystem.ErrUnsupported)
@@ -152,11 +148,7 @@ func (a *Adapter) Exists(ctx context.Context, path string) (bool, error) {
 	if err := ctx.Err(); err != nil {
 		return false, err
 	}
-	target, err := a.targetPath(path)
-	if err != nil {
-		return false, err
-	}
-	err = a.checkExistingNoSymlink(target)
+	_, _, err := a.existingPath(path)
 	if errors.Is(err, filesystem.ErrNotFound) {
 		return false, nil
 	}
@@ -170,13 +162,9 @@ func (a *Adapter) Stat(ctx context.Context, path string) (filesystem.FileInfo, e
 	if err := ctx.Err(); err != nil {
 		return filesystem.FileInfo{}, err
 	}
-	target, err := a.existingPath(path)
+	_, info, err := a.existingPath(path)
 	if err != nil {
 		return filesystem.FileInfo{}, err
-	}
-	info, err := os.Lstat(target)
-	if err != nil {
-		return filesystem.FileInfo{}, mapLocalError(err)
 	}
 	return filesystem.FileInfo{
 		Path:         path,
@@ -198,15 +186,15 @@ func (a *Adapter) ListPage(ctx context.Context, prefix string, opts filesystem.L
 	if err != nil {
 		return filesystem.Page{}, err
 	}
-	dir, displayPrefix, err := a.listRoot(prefix)
+	dir, _, err := a.existingDirectory(prefix)
 	if err != nil {
 		return filesystem.Page{}, err
 	}
 	var items []filesystem.Entry
 	if opts.Recursive {
-		items, err = a.listRecursive(ctx, dir, displayPrefix, cursor, pageSize)
+		items, err = a.listRecursive(ctx, dir, prefix, cursor, pageSize)
 	} else {
-		items, err = a.listFlat(ctx, dir, displayPrefix, cursor, pageSize)
+		items, err = a.listFlat(ctx, dir, prefix, cursor, pageSize)
 	}
 	if err != nil {
 		return filesystem.Page{}, err
@@ -239,7 +227,7 @@ func (a *Adapter) Move(ctx context.Context, src string, dst string) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	source, err := a.existingPath(src)
+	source, _, err := a.existingPath(src)
 	if err != nil {
 		return err
 	}
@@ -254,7 +242,7 @@ func (a *Adapter) Move(ctx context.Context, src string, dst string) error {
 	if err := os.MkdirAll(parent, a.dirMode(a.visibility)); err != nil {
 		return mapLocalError(err)
 	}
-	if err := a.checkExistingNoSymlink(parent); err != nil {
+	if _, err := a.walkSegments(parent, false); err != nil {
 		return err
 	}
 	if err := a.ensureTargetWritable(target, true); err != nil {
@@ -301,7 +289,7 @@ func (a *Adapter) MakeDirectory(ctx context.Context, dir string, opts filesystem
 	if err := os.MkdirAll(target, a.dirMode(visibility)); err != nil {
 		return mapLocalError(err)
 	}
-	if err := a.checkExistingNoSymlink(target); err != nil {
+	if _, err := a.walkSegments(target, false); err != nil {
 		return err
 	}
 	if err := os.Chmod(target, a.dirMode(visibility)); err != nil {
@@ -314,16 +302,12 @@ func (a *Adapter) DeleteDirectory(ctx context.Context, dir string) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	target, err := a.existingPath(dir)
+	target, info, err := a.existingPath(dir)
 	if err != nil {
 		return err
 	}
 	if target == a.root {
 		return fmt.Errorf("%w: refusing to delete root", filesystem.ErrInvalidPath)
-	}
-	info, err := os.Lstat(target)
-	if err != nil {
-		return mapLocalError(err)
 	}
 	if !info.IsDir() {
 		return fmt.Errorf("%w: not a directory", filesystem.ErrInvalidPath)
@@ -338,7 +322,7 @@ func (a *Adapter) DeleteEmptyDirectory(ctx context.Context, dir string) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	target, err := a.existingPath(dir)
+	target, _, err := a.existingPath(dir)
 	if err != nil {
 		return err
 	}
@@ -380,13 +364,9 @@ func (a *Adapter) GetVisibility(ctx context.Context, path string) (filesystem.Vi
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
-	target, err := a.existingPath(path)
+	_, info, err := a.existingPath(path)
 	if err != nil {
 		return "", err
-	}
-	info, err := os.Lstat(target)
-	if err != nil {
-		return "", mapLocalError(err)
 	}
 	mode := info.Mode().Perm()
 	if info.IsDir() {
@@ -408,13 +388,9 @@ func (a *Adapter) SetVisibility(ctx context.Context, path string, visibility fil
 	if visibility == "" || !visibility.Valid() {
 		return filesystem.ErrInvalidVisibility
 	}
-	target, err := a.existingPath(path)
+	target, info, err := a.existingPath(path)
 	if err != nil {
 		return err
-	}
-	info, err := os.Lstat(target)
-	if err != nil {
-		return mapLocalError(err)
 	}
 	mode := a.fileMode(visibility)
 	if info.IsDir() {
@@ -508,26 +484,10 @@ func (a *Adapter) directWrite(ctx context.Context, target string, r io.Reader, v
 	return mapLocalError(file.Close())
 }
 
-func (a *Adapter) listRoot(prefix string) (string, string, error) {
-	normalized, err := filesystem.NormalizePath(prefix)
-	if err != nil {
-		return "", "", err
-	}
-	if normalized == "" {
-		return a.root, "", nil
-	}
-	target, _, err := a.existingDirectory(normalized)
-	return target, normalized, err
-}
-
-func (a *Adapter) existingDirectory(normalized string) (string, os.FileInfo, error) {
-	target, err := a.existingPath(normalized)
+func (a *Adapter) existingDirectory(path string) (string, os.FileInfo, error) {
+	target, info, err := a.existingPath(path)
 	if err != nil {
 		return "", nil, err
-	}
-	info, err := os.Lstat(target)
-	if err != nil {
-		return "", nil, mapLocalError(err)
 	}
 	if !info.IsDir() {
 		return "", nil, fmt.Errorf("%w: list prefix is not a directory", filesystem.ErrInvalidPath)
@@ -630,54 +590,60 @@ func (a *Adapter) targetPath(path string) (string, error) {
 	return target, nil
 }
 
-func (a *Adapter) existingPath(path string) (string, error) {
+func (a *Adapter) existingPath(path string) (string, os.FileInfo, error) {
 	target, err := a.targetPath(path)
 	if err != nil {
-		return "", err
+		return "", nil, err
 	}
-	if err := a.checkExistingNoSymlink(target); err != nil {
-		return "", err
+	info, err := a.walkSegments(target, false)
+	if err != nil {
+		return "", nil, err
 	}
-	return target, nil
-}
-
-func (a *Adapter) checkExistingNoSymlink(target string) error {
-	return a.walkSegments(target, false)
+	return target, info, nil
 }
 
 func (a *Adapter) checkExistingPrefix(target string) error {
-	return a.walkSegments(target, true)
+	_, err := a.walkSegments(target, true)
+	return err
 }
 
-func (a *Adapter) walkSegments(target string, allowMissing bool) error {
+// target 来自 targetPath 或其父目录。逐段检查根及后代，末项信息仅供本次调用使用。
+func (a *Adapter) walkSegments(target string, allowMissing bool) (os.FileInfo, error) {
 	rel, err := filepath.Rel(a.root, target)
 	if err != nil {
-		return err
-	}
-	if rel == "." {
-		return nil
+		return nil, err
 	}
 	if rel == ".." || strings.HasPrefix(rel, ".."+string(os.PathSeparator)) || filepath.IsAbs(rel) {
-		return fmt.Errorf("%w: path escapes root", filesystem.ErrInvalidPath)
+		return nil, fmt.Errorf("%w: path escapes root", filesystem.ErrInvalidPath)
+	}
+	if rel == "." {
+		rel = ""
+	} else if !strings.HasSuffix(target, rel) {
+		return nil, filesystem.ErrInvalidPath
 	}
 	current := a.root
-	for _, segment := range strings.Split(rel, string(os.PathSeparator)) {
-		current = filepath.Join(current, segment)
+	for {
 		info, err := os.Lstat(current)
 		if err != nil {
-			if os.IsNotExist(err) {
-				if allowMissing {
-					return nil
-				}
-				return filesystem.ErrNotFound
+			if allowMissing && os.IsNotExist(err) {
+				return nil, nil
 			}
-			return mapLocalError(err)
+			return nil, mapLocalError(err)
 		}
-		if info.Mode()&os.ModeSymlink != 0 {
-			return fmt.Errorf("%w: symlink segment is not allowed", filesystem.ErrInvalidPath)
+		if info.Mode()&os.ModeSymlink != 0 || (current == a.root && !info.IsDir()) {
+			return nil, fmt.Errorf("%w: symlink segment or invalid root", filesystem.ErrInvalidPath)
 		}
+		if rel == "" {
+			return info, nil
+		}
+		// rel 始终是 target 的完整路径段后缀，直接切片避免逐层拼接。
+		_, rest, more := strings.Cut(rel, string(os.PathSeparator))
+		current = target
+		if more {
+			current = target[:len(target)-len(rest)-1]
+		}
+		rel = rest
 	}
-	return nil
 }
 
 func (a *Adapter) ensureTargetWritable(target string, overwrite bool) error {

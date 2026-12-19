@@ -17,13 +17,9 @@ func (a *Adapter) Open(ctx context.Context, path string) (io.ReadCloser, error) 
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	target, err := a.existingPath(path)
+	target, info, err := a.existingPath(path)
 	if err != nil {
 		return nil, err
-	}
-	info, err := os.Lstat(target)
-	if err != nil {
-		return nil, mapLocalError(err)
 	}
 	if !info.Mode().IsRegular() {
 		return nil, fmt.Errorf("%w: cannot open non-regular file", filesystem.ErrUnsupported)
