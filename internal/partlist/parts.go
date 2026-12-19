@@ -4,6 +4,7 @@ package partlist
 import (
 	"cmp"
 	"fmt"
+	"io"
 	"slices"
 	"strings"
 
@@ -11,6 +12,7 @@ import (
 )
 
 const MaxParts = 10000
+const MaxSize int64 = 5 << 30
 
 type part = fs.MultipartUploadPart
 
@@ -57,7 +59,7 @@ func AppendPage[T any](parts []part, page []T, marker, next int, more bool, deco
 	parts = slices.Grow(parts, len(page))
 	for _, raw := range page {
 		p := decode(raw)
-		if p.Size < 0 {
+		if p.Size < 0 || p.Size > MaxSize {
 			return nil, fmt.Errorf("invalid part size")
 		}
 		parts = append(parts, p)
@@ -73,4 +75,25 @@ func AppendPage[T any](parts []part, page []T, marker, next int, more bool, deco
 		return nil, fmt.Errorf("invalid next part marker")
 	}
 	return parts, nil
+}
+
+func CheckUpload(number int, r io.Reader, size int64) error {
+	if r == nil || !ValidNumber(number) || size < -1 || size > MaxSize {
+		return fmt.Errorf("%w: invalid multipart reader, number or size", fs.ErrInvalidPath)
+	}
+	return nil
+}
+
+func Session(path string, id *string, minSize int64) (fs.MultipartUpload, error) {
+	if id == nil || strings.TrimSpace(*id) == "" {
+		return fs.MultipartUpload{}, fmt.Errorf("missing multipart upload ID")
+	}
+	return fs.MultipartUpload{Path: path, UploadID: *id, MinPartSize: minSize, MaxPartSize: MaxSize, MaxParts: MaxParts}, nil
+}
+
+func Receipt(number int, tag *string, size int64) (part, error) {
+	if tag == nil || strings.TrimSpace(*tag) == "" {
+		return part{}, fmt.Errorf("missing ETag for part %d", number)
+	}
+	return part{PartNumber: number, ETag: *tag, Size: size}, nil
 }

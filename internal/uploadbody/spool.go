@@ -1,0 +1,62 @@
+// Package uploadbody prepares replayable request bodies of known length.
+package uploadbody
+
+import (
+	"bytes"
+	"context"
+	"io"
+	"os"
+)
+
+const memoryLimit = 8 << 10
+
+type stream struct {
+	ctx context.Context
+	src io.Reader
+}
+
+func (s stream) Read(p []byte) (int, error) {
+	if err := s.ctx.Err(); err != nil {
+		return 0, err
+	}
+	n, err := s.src.Read(p)
+	if canceled := s.ctx.Err(); canceled != nil {
+		return 0, canceled
+	}
+	return n, err
+}
+
+// Spool buffers at most memoryLimit+1 bytes of payload before switching to disk.
+// The caller owns the returned cleanup function, but never the source reader.
+func Spool(ctx context.Context, source io.Reader, pattern string) (io.ReadSeeker, int64, func(), error) {
+	r := stream{ctx, source}
+	var prefix bytes.Buffer
+	n, err := prefix.ReadFrom(io.LimitReader(r, memoryLimit+1))
+	if err != nil {
+		return nil, 0, nil, err
+	}
+	if n <= memoryLimit {
+		return bytes.NewReader(prefix.Bytes()), n, func() {}, nil
+	}
+	f, err := os.CreateTemp("", pattern)
+	if err != nil {
+		return nil, 0, nil, err
+	}
+	cleanup := func() { _ = f.Close(); _ = os.Remove(f.Name()) }
+	size, err := prefix.WriteTo(f)
+	if err == nil {
+		// Reuse the drained buffer rather than allocate another copy buffer.
+		buf := prefix.AvailableBuffer()
+		rest, copyErr := io.CopyBuffer(struct{ io.Writer }{f}, r, buf[:cap(buf)])
+		size += rest
+		err = copyErr
+	}
+	if err == nil {
+		_, err = f.Seek(0, io.SeekStart)
+	}
+	if err != nil {
+		cleanup()
+		return nil, 0, nil, err
+	}
+	return f, size, cleanup, nil
+}

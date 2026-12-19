@@ -19,6 +19,7 @@ import (
 
 	"github.com/duolabmeng6/go-filesystem"
 	"github.com/duolabmeng6/go-filesystem/internal/pathorder"
+	"github.com/duolabmeng6/go-filesystem/internal/uploadbody"
 )
 
 // ErrCollectionNameTooLong 表示服务端明确拒绝过长的集合名。
@@ -308,19 +309,12 @@ func (a *Adapter) Write(ctx context.Context, p string, r io.Reader, o filesystem
 	case *bytes.Reader, *bytes.Buffer, *strings.Reader:
 	default:
 		// Some servers reject chunked PUT. Spool only unknown-length streams.
-		f, e := os.CreateTemp("", "afile-webdav-*")
-		if e != nil {
-			return e
+		body, _, cleanup, err := uploadbody.Spool(ctx, r, "afile-webdav-*")
+		if err != nil {
+			return err
 		}
-		defer os.Remove(f.Name())
-		defer f.Close()
-		if _, e = io.Copy(f, &contextReader{ctx: ctx, reader: r}); e != nil {
-			return e
-		}
-		if _, e = f.Seek(0, io.SeekStart); e != nil {
-			return e
-		}
-		r = f
+		defer cleanup()
+		r = body
 	}
 	h := map[string]string{}
 	if !o.Overwrite {
@@ -484,17 +478,4 @@ func (a *Adapter) ListPage(ctx context.Context, p string, o filesystem.ListOptio
 		out.NextCursor = base64.RawURLEncoding.EncodeToString([]byte(out.Items[len(out.Items)-1].Path))
 	}
 	return out, nil
-}
-
-// contextReader stops spooling if the caller cancels the operation.
-type contextReader struct {
-	ctx    context.Context
-	reader io.Reader
-}
-
-func (r *contextReader) Read(p []byte) (int, error) {
-	if err := r.ctx.Err(); err != nil {
-		return 0, err
-	}
-	return r.reader.Read(p)
 }

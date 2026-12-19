@@ -10,10 +10,7 @@ import (
 	"github.com/duolabmeng6/go-filesystem/internal/partlist"
 )
 
-const (
-	ossMultipartMinPartSize = int64(100 * 1024)
-	ossMultipartMaxPartSize = int64(5 * 1024 * 1024 * 1024)
-)
+const ossMultipartMinPartSize = int64(100 * 1024)
 
 func (a *Adapter) CreateMultipartUpload(ctx context.Context, path string, opts filesystem.WriteOptions) (filesystem.MultipartUpload, error) {
 	if err := ctx.Err(); err != nil {
@@ -38,24 +35,18 @@ func (a *Adapter) CreateMultipartUpload(ctx context.Context, path string, opts f
 	if err != nil {
 		return filesystem.MultipartUpload{}, mapError(err)
 	}
-	return filesystem.MultipartUpload{
-		UploadID:    aliyunoss.ToString(result.UploadId),
-		Path:        path,
-		MinPartSize: ossMultipartMinPartSize,
-		MaxPartSize: ossMultipartMaxPartSize,
-		MaxParts:    partlist.MaxParts,
-	}, nil
+	if result == nil {
+		return filesystem.MultipartUpload{}, fmt.Errorf("oss: missing multipart response")
+	}
+	return partlist.Session(path, result.UploadId, ossMultipartMinPartSize)
 }
 
 func (a *Adapter) UploadPart(ctx context.Context, path string, uploadID string, partNumber int, r io.Reader, size int64) (filesystem.MultipartUploadPart, error) {
 	if err := ctx.Err(); err != nil {
 		return filesystem.MultipartUploadPart{}, err
 	}
-	if r == nil {
-		return filesystem.MultipartUploadPart{}, fmt.Errorf("%w: nil reader", filesystem.ErrInvalidPath)
-	}
-	if !partlist.ValidNumber(partNumber) {
-		return filesystem.MultipartUploadPart{}, fmt.Errorf("%w: invalid part number", filesystem.ErrInvalidPath)
+	if err := partlist.CheckUpload(partNumber, r, size); err != nil {
+		return filesystem.MultipartUploadPart{}, err
 	}
 	part := int32(partNumber)
 	request := &aliyunoss.UploadPartRequest{
@@ -72,11 +63,10 @@ func (a *Adapter) UploadPart(ctx context.Context, path string, uploadID string, 
 	if err != nil {
 		return filesystem.MultipartUploadPart{}, mapError(err)
 	}
-	return filesystem.MultipartUploadPart{
-		PartNumber: partNumber,
-		ETag:       aliyunoss.ToString(result.ETag),
-		Size:       size,
-	}, nil
+	if result == nil {
+		return filesystem.MultipartUploadPart{}, fmt.Errorf("oss: missing part response")
+	}
+	return partlist.Receipt(partNumber, result.ETag, size)
 }
 
 func (a *Adapter) ListMultipartUploadParts(ctx context.Context, path string, uploadID string) ([]filesystem.MultipartUploadPart, error) {

@@ -14,10 +14,7 @@ import (
 	"github.com/duolabmeng6/go-filesystem/internal/partlist"
 )
 
-const (
-	s3MultipartMinPartSize = int64(5 * 1024 * 1024)
-	s3MultipartMaxPartSize = int64(5 * 1024 * 1024 * 1024)
-)
+const s3MultipartMinPartSize = int64(5 * 1024 * 1024)
 
 func (a *Adapter) CreateMultipartUpload(ctx context.Context, path string, opts filesystem.WriteOptions) (filesystem.MultipartUpload, error) {
 	if err := ctx.Err(); err != nil {
@@ -51,24 +48,18 @@ func (a *Adapter) CreateMultipartUpload(ctx context.Context, path string, opts f
 	if err != nil {
 		return filesystem.MultipartUpload{}, mapError(err)
 	}
-	return filesystem.MultipartUpload{
-		UploadID:    awsString(output.UploadId),
-		Path:        path,
-		MinPartSize: s3MultipartMinPartSize,
-		MaxPartSize: s3MultipartMaxPartSize,
-		MaxParts:    partlist.MaxParts,
-	}, nil
+	if output == nil {
+		return filesystem.MultipartUpload{}, fmt.Errorf("s3: missing multipart response")
+	}
+	return partlist.Session(path, output.UploadId, s3MultipartMinPartSize)
 }
 
 func (a *Adapter) UploadPart(ctx context.Context, path string, uploadID string, partNumber int, r io.Reader, size int64) (filesystem.MultipartUploadPart, error) {
 	if err := ctx.Err(); err != nil {
 		return filesystem.MultipartUploadPart{}, err
 	}
-	if r == nil {
-		return filesystem.MultipartUploadPart{}, fmt.Errorf("%w: nil reader", filesystem.ErrInvalidPath)
-	}
-	if !partlist.ValidNumber(partNumber) {
-		return filesystem.MultipartUploadPart{}, fmt.Errorf("%w: invalid part number", filesystem.ErrInvalidPath)
+	if err := partlist.CheckUpload(partNumber, r, size); err != nil {
+		return filesystem.MultipartUploadPart{}, err
 	}
 	part := int32(partNumber)
 	input := &awss3.UploadPartInput{
@@ -85,11 +76,10 @@ func (a *Adapter) UploadPart(ctx context.Context, path string, uploadID string, 
 	if err != nil {
 		return filesystem.MultipartUploadPart{}, mapError(err)
 	}
-	return filesystem.MultipartUploadPart{
-		PartNumber: partNumber,
-		ETag:       awsString(output.ETag),
-		Size:       size,
-	}, nil
+	if output == nil {
+		return filesystem.MultipartUploadPart{}, fmt.Errorf("s3: missing part response")
+	}
+	return partlist.Receipt(partNumber, output.ETag, size)
 }
 
 func (a *Adapter) ListMultipartUploadParts(ctx context.Context, path string, uploadID string) ([]filesystem.MultipartUploadPart, error) {

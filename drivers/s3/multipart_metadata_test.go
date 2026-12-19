@@ -8,6 +8,7 @@ import (
 
 	awss3 "github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
+	"github.com/duolabmeng6/go-filesystem/internal/objecttest"
 )
 
 type metadataListClient struct {
@@ -78,9 +79,9 @@ func TestListMultipartUploadPartsAcceptsEmptyPartAndPagination(t *testing.T) {
 
 func TestPartMetadataProduct(t *testing.T) {
 	for _, n := range []int32{-1, 0, 1, 9999, 10000, 10001} {
-		for _, size := range []int64{-1, 0, 1, 1 << 32} {
+		for _, size := range []int64{-1, 0, 1, 1 << 32, 5 << 30, 5<<30 + 1} {
 			for _, tag := range []string{"", " ", "etag"} {
-				valid := n >= 1 && n <= 10000 && size >= 0 && tag == "etag"
+				valid := n >= 1 && n <= 10000 && size >= 0 && size <= 5<<30 && tag == "etag"
 				client := &metadataListClient{mockClient: newMockClient(), pages: []*awss3.ListPartsOutput{{IsTruncated: boolPtr(false), Parts: []types.Part{{PartNumber: &n, Size: &size, ETag: &tag}}}}}
 				a := &Adapter{client: client, bucket: "bucket"}
 				parts, err := a.ListMultipartUploadParts(t.Context(), "key", "id")
@@ -114,4 +115,27 @@ func BenchmarkListParts(b *testing.B) {
 			b.Fatal(len(parts), err)
 		}
 	}
+}
+
+type receiptClient struct {
+	Client
+	objecttest.Receipt
+}
+
+func (c *receiptClient) CreateMultipartUpload(context.Context, *awss3.CreateMultipartUploadInput, ...func(*awss3.Options)) (*awss3.CreateMultipartUploadOutput, error) {
+	if c.Missing {
+		return nil, nil
+	}
+	return &awss3.CreateMultipartUploadOutput{UploadId: c.Tag}, nil
+}
+func (c *receiptClient) UploadPart(context.Context, *awss3.UploadPartInput, ...func(*awss3.Options)) (*awss3.UploadPartOutput, error) {
+	c.Calls++
+	if c.Missing {
+		return nil, nil
+	}
+	return &awss3.UploadPartOutput{ETag: c.Tag}, nil
+}
+func TestUploadReceipts(t *testing.T) {
+	c := new(receiptClient)
+	objecttest.UploadReceipts(t, &Adapter{client: c}, &c.Receipt)
 }

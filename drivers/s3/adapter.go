@@ -1,13 +1,13 @@
 package s3
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/url"
-	"os"
 	"strings"
 	"time"
 
@@ -21,6 +21,7 @@ import (
 	"github.com/duolabmeng6/go-filesystem"
 	"github.com/duolabmeng6/go-filesystem/internal/objectlist"
 	"github.com/duolabmeng6/go-filesystem/internal/objectread"
+	"github.com/duolabmeng6/go-filesystem/internal/uploadbody"
 )
 
 type Adapter struct {
@@ -56,7 +57,7 @@ func (a *Adapter) Write(ctx context.Context, path string, r io.Reader, opts file
 			return err
 		}
 	}
-	body, contentLength, cleanup, err := preparePutObjectBody(r)
+	body, contentLength, cleanup, err := preparePutObjectBody(ctx, r)
 	if err != nil {
 		return err
 	}
@@ -79,40 +80,26 @@ func (a *Adapter) Write(ctx context.Context, path string, r io.Reader, opts file
 	return mapWriteError(err, opts.Overwrite)
 }
 
-func preparePutObjectBody(r io.Reader) (io.Reader, int64, func(), error) {
+func preparePutObjectBody(ctx context.Context, r io.Reader) (io.Reader, int64, func(), error) {
 	if seeker, ok := r.(io.ReadSeeker); ok {
 		current, err := seeker.Seek(0, io.SeekCurrent)
 		if err != nil {
-			return nil, 0, func() {}, err
+			return nil, 0, nil, err
 		}
 		end, err := seeker.Seek(0, io.SeekEnd)
 		if err != nil {
-			return nil, 0, func() {}, err
+			return nil, 0, nil, err
 		}
 		if _, err := seeker.Seek(current, io.SeekStart); err != nil {
-			return nil, 0, func() {}, err
+			return nil, 0, nil, err
 		}
 		return seeker, end - current, func() {}, nil
 	}
-	tmp, err := os.CreateTemp("", "go-filesystem-s3-put-*")
-	if err != nil {
-		return nil, 0, func() {}, err
+	if buf, ok := r.(*bytes.Buffer); ok {
+		data := buf.Next(buf.Len())
+		return bytes.NewReader(data), int64(len(data)), func() {}, nil
 	}
-	cleanup := func() {
-		name := tmp.Name()
-		_ = tmp.Close()
-		_ = os.Remove(name)
-	}
-	size, err := io.Copy(tmp, r)
-	if err != nil {
-		cleanup()
-		return nil, 0, func() {}, err
-	}
-	if _, err := tmp.Seek(0, io.SeekStart); err != nil {
-		cleanup()
-		return nil, 0, func() {}, err
-	}
-	return tmp, size, cleanup, nil
+	return uploadbody.Spool(ctx, r, "go-filesystem-s3-put-*")
 }
 
 func (a *Adapter) Open(ctx context.Context, path string) (io.ReadCloser, error) {

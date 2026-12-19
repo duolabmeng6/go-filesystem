@@ -63,3 +63,26 @@ func TestCollectionRejectionIsSpecificAndSafe(t *testing.T) {
 		}
 	}
 }
+
+func TestStreamWritesUseExactLength(t *testing.T) {
+	for _, n := range []int{0, 1, 8191, 8192, 8193, 65537} {
+		content := strings.Repeat("z", n)
+		s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			data, err := io.ReadAll(r.Body)
+			if err != nil || r.ContentLength != int64(n) || len(r.TransferEncoding) != 0 || string(data) != content {
+				t.Errorf("n=%d size=%d data=%d err=%v", n, r.ContentLength, len(data), err)
+			}
+			w.WriteHeader(201)
+		}))
+		base, err := ParseURL(s.URL)
+		if err != nil {
+			t.Fatal(err)
+		}
+		a := &Adapter{base: base, client: s.Client()}
+		err = a.Write(t.Context(), "file", struct{ io.Reader }{strings.NewReader(content)}, filesystem.DefaultWriteOptions())
+		s.Close()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+}

@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	aliyunoss "github.com/aliyun/alibabacloud-oss-go-sdk-v2/oss"
+	"github.com/duolabmeng6/go-filesystem/internal/objecttest"
 )
 
 type metadataListClient struct {
@@ -65,9 +66,9 @@ func TestListMultipartUploadPartsAcceptsEmptyPartAndPagination(t *testing.T) {
 
 func TestPartMetadataProduct(t *testing.T) {
 	for _, n := range []int32{-1, 0, 1, 9999, 10000, 10001} {
-		for _, size := range []int64{-1, 0, 1, 1 << 32} {
+		for _, size := range []int64{-1, 0, 1, 1 << 32, 5 << 30, 5<<30 + 1} {
 			for _, tag := range []string{"", " ", "etag"} {
-				valid := n >= 1 && n <= 10000 && size >= 0 && tag == "etag"
+				valid := n >= 1 && n <= 10000 && size >= 0 && size <= 5<<30 && tag == "etag"
 				client := &metadataListClient{mockClient: newMockClient(), pages: []*aliyunoss.ListPartsResult{{Parts: []aliyunoss.Part{{PartNumber: n, Size: size, ETag: &tag}}}}}
 				a := &Adapter{client: client, bucket: "bucket"}
 				parts, err := a.ListMultipartUploadParts(t.Context(), "key", "id")
@@ -100,4 +101,27 @@ func BenchmarkListParts(b *testing.B) {
 			b.Fatal(len(parts), err)
 		}
 	}
+}
+
+type receiptClient struct {
+	Client
+	objecttest.Receipt
+}
+
+func (c *receiptClient) InitiateMultipartUpload(context.Context, *aliyunoss.InitiateMultipartUploadRequest, ...func(*aliyunoss.Options)) (*aliyunoss.InitiateMultipartUploadResult, error) {
+	if c.Missing {
+		return nil, nil
+	}
+	return &aliyunoss.InitiateMultipartUploadResult{UploadId: c.Tag}, nil
+}
+func (c *receiptClient) UploadPart(context.Context, *aliyunoss.UploadPartRequest, ...func(*aliyunoss.Options)) (*aliyunoss.UploadPartResult, error) {
+	c.Calls++
+	if c.Missing {
+		return nil, nil
+	}
+	return &aliyunoss.UploadPartResult{ETag: c.Tag}, nil
+}
+func TestUploadReceipts(t *testing.T) {
+	c := new(receiptClient)
+	objecttest.UploadReceipts(t, &Adapter{client: c}, &c.Receipt)
 }
