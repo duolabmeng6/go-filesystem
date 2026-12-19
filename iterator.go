@@ -47,6 +47,10 @@ func (it *pageIterator) Next(ctx context.Context) (Entry, error) {
 			}
 		}
 		page, err := it.disk.ListPage(ctx, it.prefix, WithRecursive(it.opts.Recursive), WithPageSize(it.opts.PageSize), WithCursor(it.opts.Cursor))
+		// 只有完整页面的空游标才能结束遍历。驱动读取中断不能当成目录末尾。
+		if errors.Is(err, io.EOF) {
+			return Entry{}, newOpError("list page", it.disk.name, it.prefix, io.ErrUnexpectedEOF)
+		}
 		if err != nil {
 			return Entry{}, err
 		}
@@ -93,4 +97,28 @@ func collectIterator(ctx context.Context, it EntryIterator, typ EntryType) ([]st
 			paths = append(paths, entry.Path)
 		}
 	}
+}
+
+// ScanTree 完整递归扫描目录。支持一次遍历的驱动只列出每个目录一次，其他驱动沿用分页。
+// 结果不是跨目录的原子快照。使用方必须检查 Next 错误并在结束时调用 Close。
+func (d *Disk) ScanTree(ctx context.Context, prefix string) (EntryIterator, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	normalized, err := NormalizePath(prefix)
+	if err != nil {
+		return nil, newOpError("list", d.name, prefix, err)
+	}
+	adapter := d.adapter
+	// 只读装饰器透明转发列表。保留有路径映射、权限过滤或缓存语义的其他装饰器。
+	if ro, ok := adapter.(*readOnlyAdapter); ok {
+		adapter = ro.adapter
+	}
+	if scanner, ok := adapter.(interface {
+		ScanTree(context.Context, string) (EntryIterator, error)
+	}); ok {
+		it, err := scanner.ScanTree(ctx, normalized)
+		return it, newOpError("list", d.name, normalized, err)
+	}
+	return d.List(ctx, normalized, WithRecursive(true))
 }

@@ -465,33 +465,46 @@ func (a *Adapter) ListPage(ctx context.Context, p string, o filesystem.ListOptio
 		return filesystem.Page{}, filesystem.ErrInvalidPath
 	}
 	return req.Read(ctx, dir, dir, func(parent string) ([]os.FileInfo, error) {
-		items, err := a.propfind(ctx, parent, "1")
-		if err != nil {
-			return nil, err
-		}
-		prefix := parent
-		if prefix != "" {
-			prefix += "/"
-		}
-		// 游标只包含路径。必须在截取页面前排除重复键和不属于本层的成员。
-		seen := make(map[string]struct{}, len(items))
-		children := make([]os.FileInfo, 0, len(items))
-		for i := range items {
-			item := &items[i]
-			if item.Path == parent {
-				continue
-			}
-			name, ok := strings.CutPrefix(item.Path, prefix)
-			if !ok || name == "" || strings.Contains(name, "/") {
-				return nil, fmt.Errorf("webdav response contains unexpected path")
-			}
-			if _, exists := seen[name]; exists {
-				return nil, fmt.Errorf("webdav response contains duplicate path")
-			}
-			seen[name] = struct{}{}
-			item.Path = name
-			children = append(children, davChild{item})
-		}
-		return children, nil
+		return a.readDir(ctx, parent)
 	})
+}
+
+// ScanTree 在一次扫描内复用各层 PROPFIND 的结果。
+func (a *Adapter) ScanTree(ctx context.Context, p string) (filesystem.EntryIterator, error) {
+	dir, err := filesystem.NormalizePath(p)
+	if err != nil {
+		return nil, err
+	}
+	return listing.ScanTree(dir, dir, a.readDir), nil
+}
+
+func (a *Adapter) readDir(ctx context.Context, parent string) ([]os.FileInfo, error) {
+	items, err := a.propfind(ctx, parent, "1")
+	if err != nil {
+		return nil, err
+	}
+	prefix := parent
+	if prefix != "" {
+		prefix += "/"
+	}
+	// 游标只包含路径。必须在截取页面前排除重复键和不属于本层的成员。
+	seen := make(map[string]struct{}, len(items))
+	children := make([]os.FileInfo, 0, len(items))
+	for i := range items {
+		item := &items[i]
+		if item.Path == parent {
+			continue
+		}
+		name, ok := strings.CutPrefix(item.Path, prefix)
+		if !ok || name == "" || strings.Contains(name, "/") {
+			return nil, fmt.Errorf("webdav response contains unexpected path")
+		}
+		if _, exists := seen[name]; exists {
+			return nil, fmt.Errorf("webdav response contains duplicate path")
+		}
+		seen[name] = struct{}{}
+		item.Path = name
+		children = append(children, davChild{item})
+	}
+	return children, nil
 }

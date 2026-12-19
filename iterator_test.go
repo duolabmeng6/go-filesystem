@@ -142,3 +142,34 @@ func TestPageIteratorPageErrorCanRetry(t *testing.T) {
 		t.Fatalf("final error = %v", err)
 	}
 }
+
+func TestScanTreeRejectsIncompletePage(t *testing.T) {
+	ctx := t.Context()
+	for _, partial := range []bool{false, true} {
+		a := &cursorTestAdapter{memoryAdapter: newMemoryAdapter()}
+		a.onList = func(_ context.Context, opts ListOptions) (Page, error) {
+			if !opts.Recursive {
+				t.Fatal("nonrecursive scan")
+			}
+			if partial && opts.Cursor == "" {
+				return Page{Items: []Entry{{Path: "first", Type: EntryFile}}, NextCursor: "next"}, nil
+			}
+			return Page{}, io.EOF
+		}
+		it, err := NewDisk(a).ScanTree(ctx, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if partial {
+			if v, err := it.Next(ctx); err != nil || v.Path != "first" {
+				t.Fatal(v, err)
+			}
+		}
+		if _, err := it.Next(ctx); errors.Is(err, io.EOF) || !errors.Is(err, io.ErrUnexpectedEOF) {
+			t.Fatal(err)
+		}
+		if err := it.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+}

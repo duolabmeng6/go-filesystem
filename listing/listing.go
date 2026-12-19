@@ -4,7 +4,9 @@ package listing
 import (
 	"context"
 	"encoding/base64"
+	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path"
 	"slices"
@@ -36,94 +38,141 @@ func (r Request) Read(ctx context.Context, dir, prefix string, readDir func(stri
 	if r.limit <= 0 {
 		r.limit = 1000
 	}
-	var page filesystem.Page
-	var walk func(string, string) error
-	walk = func(dir, prefix string) error {
-		if err := ctx.Err(); err != nil {
-			return err
+	it := walker{
+		req: r, stack: []frame{{dir: dir, prefix: prefix}},
+		read: func(_ context.Context, dir string) ([]os.FileInfo, error) { return readDir(dir) },
+	}
+	page := filesystem.Page{Items: []filesystem.Entry{}}
+	for {
+		entry, err := it.Next(ctx)
+		if err == io.EOF {
+			return page, nil
 		}
-		list, err := readDir(dir)
 		if err != nil {
-			return err
+			return filesystem.Page{}, err
 		}
+		if len(page.Items) == r.limit {
+			page.NextCursor = base64.RawURLEncoding.EncodeToString([]byte(page.Items[r.limit-1].Path))
+			return page, nil
+		}
+		if len(page.Items) == 0 {
+			page.Items = make([]filesystem.Entry, 0, min(it.firstSize, r.limit))
+		}
+		page.Items = append(page.Items, entry)
+	}
+}
+
+// ScanTree 从已校验的目录开始深度优先遍历。每层只读取一次，调用者结束时应关闭迭代器。
+// read 必须返回可原地排序的完整目录，不能用 io.EOF 表示读取失败。
+func ScanTree(dir, prefix string, read func(context.Context, string) ([]os.FileInfo, error)) filesystem.EntryIterator {
+	return &walker{req: Request{recursive: true}, stack: []frame{{dir: dir, prefix: prefix}}, read: read}
+}
+
+type frame struct {
+	dir, prefix string
+	items       []os.FileInfo
+	loaded      bool
+}
+
+type walker struct {
+	req       Request
+	stack     []frame
+	read      func(context.Context, string) ([]os.FileInfo, error)
+	firstSize int
+}
+
+func (w *walker) Close() error {
+	w.stack = nil
+	w.read = nil
+	return nil
+}
+
+func (w *walker) Next(ctx context.Context) (filesystem.Entry, error) {
+	for len(w.stack) > 0 {
 		if err := ctx.Err(); err != nil {
-			return err
+			return filesystem.Entry{}, err
 		}
-		if prefix != "" {
-			prefix += "/"
-		}
-		// 只剔除游标之前的兄弟。递归时必须保留同名目录以读取其未访问的子项。
-		if rest, ok := strings.CutPrefix(r.cursor, prefix); ok && rest != "" {
-			boundary, _, _ := strings.Cut(rest, "/")
-			list = slices.DeleteFunc(list, func(info os.FileInfo) bool {
-				name := info.Name()
-				return name < boundary || (!r.recursive && name == boundary)
-			})
-		}
-		if r.limit == 1 && !r.recursive && r.cursor == "" && len(list) > 2 {
-			// 首页连接检测只消费第一项和用于判断续页的第二项。相同名称保留原顺序。
-			first, second := list[0], list[1]
-			if compareName(second, first) < 0 {
-				first, second = second, first
+		f := &w.stack[len(w.stack)-1]
+		if !f.loaded {
+			list, err := w.read(ctx, f.dir)
+			if errors.Is(err, io.EOF) {
+				return filesystem.Entry{}, io.ErrUnexpectedEOF
 			}
-			for _, item := range list[2:] {
-				if compareName(item, second) < 0 {
-					if compareName(item, first) < 0 {
-						first, second = item, first
-					} else {
-						second = item
-					}
-				}
+			if err != nil {
+				return filesystem.Entry{}, err
 			}
-			list = []os.FileInfo{first, second}
-		} else if !slices.IsSortedFunc(list, compareName) {
-			slices.SortStableFunc(list, compareName)
-		}
-		if page.Items == nil {
-			page.Items = make([]filesystem.Entry, 0, min(len(list), r.limit))
-		}
-		for _, v := range list {
 			if err := ctx.Err(); err != nil {
-				return err
+				return filesystem.Entry{}, err
 			}
-			name := v.Name()
-			if name == "" || name == "." || name == ".." || strings.Contains(name, "/") {
-				return filesystem.ErrInvalidPath
+			if f.prefix != "" {
+				f.prefix += "/"
 			}
-			p := prefix + name
-			after := p > r.cursor
-			if r.recursive && r.cursor != "" {
-				after = pathorder.Compare(p, r.cursor) > 0
-			}
-			if after {
-				if len(page.Items) == r.limit {
-					page.NextCursor = base64.RawURLEncoding.EncodeToString([]byte(page.Items[r.limit-1].Path))
-					return nil
-				}
-				kind := filesystem.EntryFile
-				if v.IsDir() {
-					kind = filesystem.EntryDirectory
-				}
-				page.Items = append(page.Items, filesystem.Entry{Path: p, Type: kind, Size: v.Size(), LastModified: v.ModTime()})
-			}
-			if !r.recursive || !v.IsDir() || v.Mode()&os.ModeSymlink != 0 {
-				continue
-			}
-			if after || r.cursor == p || strings.HasPrefix(r.cursor, p+"/") {
-				if err := walk(path.Join(dir, name), p); err != nil {
-					return err
-				}
-			}
-			if page.NextCursor != "" {
-				return nil
+			f.items = w.req.prepare(f.prefix, list)
+			f.loaded = true
+			if len(w.stack) == 1 {
+				w.firstSize = len(f.items)
 			}
 		}
-		return ctx.Err()
+		if len(f.items) == 0 {
+			*f = frame{}
+			w.stack = w.stack[:len(w.stack)-1]
+			continue
+		}
+		v := f.items[0]
+		name := v.Name()
+		if name == "" || name == "." || name == ".." || strings.Contains(name, "/") {
+			return filesystem.Entry{}, filesystem.ErrInvalidPath
+		}
+		f.items = f.items[1:]
+		p := f.prefix + name
+		after := p > w.req.cursor
+		if w.req.recursive && w.req.cursor != "" {
+			after = pathorder.Compare(p, w.req.cursor) > 0
+		}
+		isDir := v.IsDir()
+		if w.req.recursive && isDir && v.Mode()&os.ModeSymlink == 0 && (after || w.req.cursor == p || strings.HasPrefix(w.req.cursor, p+"/")) {
+			w.stack = append(w.stack, frame{dir: path.Join(f.dir, name), prefix: p})
+		}
+		if after {
+			kind := filesystem.EntryFile
+			if isDir {
+				kind = filesystem.EntryDirectory
+			}
+			return filesystem.Entry{Path: p, Type: kind, Size: v.Size(), LastModified: v.ModTime()}, nil
+		}
 	}
-	if err := walk(dir, prefix); err != nil {
-		return filesystem.Page{}, err
+	return filesystem.Entry{}, io.EOF
+}
+
+func (r Request) prepare(prefix string, list []os.FileInfo) []os.FileInfo {
+	// 只剔除游标之前的兄弟。递归时必须保留同名目录以读取其未访问的子项。
+	if rest, ok := strings.CutPrefix(r.cursor, prefix); ok && rest != "" {
+		boundary, _, _ := strings.Cut(rest, "/")
+		list = slices.DeleteFunc(list, func(info os.FileInfo) bool {
+			name := info.Name()
+			return name < boundary || (!r.recursive && name == boundary)
+		})
 	}
-	return page, nil
+	if r.limit == 1 && !r.recursive && r.cursor == "" && len(list) > 2 {
+		// 首页连接检测只消费第一项和用于判断续页的第二项。相同名称保留原顺序。
+		first, second := list[0], list[1]
+		if compareName(second, first) < 0 {
+			first, second = second, first
+		}
+		for _, item := range list[2:] {
+			if compareName(item, second) < 0 {
+				if compareName(item, first) < 0 {
+					first, second = item, first
+				} else {
+					second = item
+				}
+			}
+		}
+		list = []os.FileInfo{first, second}
+	} else if !slices.IsSortedFunc(list, compareName) {
+		slices.SortStableFunc(list, compareName)
+	}
+	return list
 }
 
 func compareName(a, b os.FileInfo) int { return strings.Compare(a.Name(), b.Name()) }

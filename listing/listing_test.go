@@ -3,7 +3,10 @@ package listing
 import (
 	"context"
 	"errors"
+	"fmt"
+	"io"
 	"io/fs"
+	"maps"
 	"math"
 	"os"
 	"slices"
@@ -100,5 +103,86 @@ func TestReadFailures(t *testing.T) {
 		if !errors.Is(err, context.Canceled) || calls != 1 {
 			t.Fatalf("calls=%d err=%v", calls, err)
 		}
+	}
+}
+
+func TestScanTree(t *testing.T) {
+	for _, n := range []int{0, 1, 999, 1000, 1001, 4097} {
+		tree := fstest.MapFS{"a/x": {}, "a/y/deep": {}, "a!/file": {}, "link": {Mode: fs.ModeSymlink}}
+		for i := range n {
+			tree[fmt.Sprintf("a/y/%05d", i)] = &fstest.MapFile{Data: []byte("data")}
+		}
+		calls := map[string]int{}
+		it := ScanTree(".", "base", func(ctx context.Context, dir string) ([]os.FileInfo, error) {
+			calls[dir]++
+			children, err := fs.ReadDir(tree, dir)
+			if err != nil {
+				return nil, err
+			}
+			var list []os.FileInfo
+			for _, child := range children {
+				info, err := child.Info()
+				if err != nil {
+					return nil, err
+				}
+				list = append(list, info)
+			}
+			slices.Reverse(list)
+			return list, nil
+		})
+		var got []string
+		for {
+			v, err := it.Next(t.Context())
+			if err == io.EOF {
+				break
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			got = append(got, v.Path)
+		}
+		if err := it.Close(); err != nil {
+			t.Fatal(err)
+		}
+		var want []string
+		if err := fs.WalkDir(tree, ".", func(p string, d fs.DirEntry, err error) error {
+			if p != "." {
+				want = append(want, "base/"+p)
+			}
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if !slices.Equal(got, want) || !maps.Equal(calls, map[string]int{".": 1, "a": 1, "a/y": 1, "a!": 1}) {
+			t.Fatalf("n=%d got %d want %d calls=%v", n, len(got), len(want), calls)
+		}
+	}
+}
+
+func TestScanTreeStops(t *testing.T) {
+	calls := 0
+	it := ScanTree(".", "", func(ctx context.Context, dir string) ([]os.FileInfo, error) {
+		calls++
+		if calls == 1 {
+			return nil, fmt.Errorf("remote: %w", io.EOF)
+		}
+		return []os.FileInfo{probeInfo{"ok", 42}}, nil
+	})
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if _, err := it.Next(ctx); !errors.Is(err, context.Canceled) || calls != 0 {
+		t.Fatal(err, calls)
+	}
+	if _, err := it.Next(t.Context()); !errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, io.EOF) {
+		t.Fatalf("incomplete directory: %v", err)
+	}
+	if entry, err := it.Next(t.Context()); err != nil || entry.Path != "ok" || entry.Size != 42 {
+		t.Fatal(entry, err)
+	}
+	if err := it.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := it.Next(t.Context()); err != io.EOF || calls != 2 {
+		t.Fatal(err, calls)
 	}
 }
